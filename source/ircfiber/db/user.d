@@ -57,6 +57,8 @@ final class UserRepository {
             o.sparse = true;
             collection.createIndex(Bson(["oauthIdentities.provider": Bson(1), "oauthIdentities.subject": Bson(1)]), o);
         } catch (Exception e) logWarn("users oauthIdentities index: %s", e.msg);
+        try collection.createIndex(Bson(["previousUsernames.nameKey": Bson(1)]));
+        catch (Exception e) logWarn("users previousUsernames index: %s", e.msg);
     }
 
     /// Finds a user by username.
@@ -209,6 +211,65 @@ final class UserRepository {
         return collection.updateOne(
             Bson(["id": Bson(id.toString())]),
             Bson(["$set": Bson(["isTestAccount": Bson(value)])])).matchedCount > 0;
+    }
+
+    /// Atomically records whether the owner picked the username. False when
+    /// no user has `id`; throws on database errors.
+    bool setUsernameChosen(UUID id, bool chosen) {
+        return collection.updateOne(
+            Bson(["id": Bson(id.toString())]),
+            Bson(["$set": Bson(["usernameChosen": Bson(chosen)])])).matchedCount > 0;
+    }
+
+    /// Unlinks (`provider`, `subject`) only while the stored account keeps
+    /// another way in (a non-empty password or a second identity), checked
+    /// in the same write, so two concurrent unlinks cannot remove the last
+    /// method. False when nothing was removed; throws on database errors.
+    bool pullOAuthIdentityGuarded(UUID id, string provider, string subject) {
+        auto filter = Bson([
+            "id": Bson(id.toString()),
+            "$or": Bson([
+                Bson(["passwordHash": Bson(["$nin": Bson([Bson(""), Bson(null)])])]),
+                Bson(["oauthIdentities.1": Bson(["$exists": Bson(true)])])
+            ])
+        ]);
+        auto update = Bson(["$pull": Bson(["oauthIdentities": Bson([
+            "provider": Bson(provider), "subject": Bson(subject)])])]);
+        return collection.updateOne(filter, update).modifiedCount > 0;
+    }
+
+    /// The account holding `name` (ASCII case-insensitive) from a rename
+    /// whose hold has not expired at `now`; `User.init` when none.
+    User findByHeldUsername(string name, SysTime now) {
+        if (name.length == 0) return User.init;
+        auto doc = collection.findOne(Bson(["previousUsernames": Bson(["$elemMatch": Bson([
+            "nameKey": Bson(heldNameKey(name)),
+            "heldUntil": Bson(["$gt": Bson(cast(double) now.toUnixTime)])
+        ])])]));
+        if (doc.isNull) return User.init;
+        return docFromBson(doc);
+    }
+
+    /// Up to `limit` accounts with at least one hold expired at `now`.
+    User[] findWithExpiredHolds(SysTime now, int limit) {
+        User[] results;
+        FindOptions findOpts;
+        findOpts.limit = limit;
+        auto filter = Bson(["previousUsernames.heldUntil": Bson(["$lte": Bson(cast(double) now.toUnixTime)])]);
+        foreach (doc; collection.find(filter, findOpts)) {
+            if (doc.isNull) continue;
+            try results ~= docFromBson(doc);
+            catch (Exception e) logWarn("UserRepository.findWithExpiredHolds: skipping broken doc: %s", e.msg);
+        }
+        return results;
+    }
+
+    /// Removes the held username with `nameKey` from the account. False when
+    /// nothing was removed; throws on database errors.
+    bool pullPreviousUsername(UUID id, string nameKey) {
+        return collection.updateOne(
+            Bson(["id": Bson(id.toString())]),
+            Bson(["$pull": Bson(["previousUsernames": Bson(["nameKey": Bson(nameKey)])])])).modifiedCount > 0;
     }
 
     /// Atomically sets the per-user fund-nudge opt-out. False when no user
@@ -472,9 +533,21 @@ final class UserRepository {
                 // Doubles for the same reason as lastLoginAt above.
                 "linkedAt": Bson(cast(double) o.linkedAt.toUnixTime),
                 "lastUsedAt": Bson(cast(double) o.lastUsedAt.toUnixTime),
-                "useCount": Bson(cast(double) o.useCount)
+                "useCount": Bson(cast(double) o.useCount),
+                "display": Bson(o.display)
             ]);
         fields["oauthIdentities"] = Bson(ids);
+        fields["usernameChosen"] = Bson(u.usernameChosen);
+        fields["usernameChangedAt"] = Bson(cast(double) u.usernameChangedAt.toUnixTime);
+        Bson[] held;
+        foreach (p; u.previousUsernames)
+            held ~= Bson([
+                "name": Bson(p.name),
+                "nameKey": Bson(p.nameKey),
+                "heldUntil": Bson(cast(double) p.heldUntil.toUnixTime),
+                "nickServGrouped": Bson(p.nickServGrouped)
+            ]);
+        fields["previousUsernames"] = Bson(held);
         return Bson(fields);
     }
 
@@ -537,11 +610,39 @@ final class UserRepository {
                     const lu = readBsonTimestamp(e["lastUsedAt"]);
                     if (lu > 0) o.lastUsedAt = SysTime(unixTimeToStdTime(lu));
                     o.useCount = readBsonTimestamp(e["useCount"]);
+                    if (e["display"].type == Bson.Type.string) o.display = e["display"].get!string;
                     u.oauthIdentities ~= o;
                 }
         } catch (Exception) { u.oauthIdentities = []; }
+        // Missing keys (rows from before chosen usernames) read as defaults.
+        try { if (doc["usernameChosen"].type == Bson.Type.bool_) u.usernameChosen = doc["usernameChosen"].get!bool; } catch (Exception) {}
+        try {
+            const ch = readBsonTimestamp(doc["usernameChangedAt"]);
+            if (ch > 0) u.usernameChangedAt = SysTime(unixTimeToStdTime(ch));
+        } catch (Exception) {}
+        try {
+            if (doc["previousUsernames"].type == Bson.Type.array)
+                foreach (e; doc["previousUsernames"]) {
+                    PreviousUsername p;
+                    p.name = e["name"].get!string;
+                    p.nameKey = e["nameKey"].get!string;
+                    const hu = readBsonTimestamp(e["heldUntil"]);
+                    if (hu > 0) p.heldUntil = SysTime(unixTimeToStdTime(hu));
+                    if (e["nickServGrouped"].type == Bson.Type.bool_) p.nickServGrouped = e["nickServGrouped"].get!bool;
+                    u.previousUsernames ~= p;
+                }
+        } catch (Exception) { u.previousUsernames = []; }
         return u;
     }
+}
+
+/// `PreviousUsername.nameKey` for `name`: ASCII letters lowered, every other
+/// byte kept (the backend's `asciiLowerStr`).
+private string heldNameKey(string name) @safe pure {
+    import std.ascii : toLower;
+    auto lowered = new char[name.length];
+    foreach (i, char c; name) lowered[i] = toLower(c);
+    return lowered.idup;
 }
 
 /// A write-concern timeout can accompany ok:1 and n:1. It is not durable
@@ -606,6 +707,37 @@ unittest {
     assert((restored.createdAt.stdTime - unixTimeToStdTime(0)) / 10_000 == createdAtMs);
     auto legacy = UserRepository.docFromBson(UserRepository.userToBson(user));
     assert(legacy.createdAt.toUnixTime == 1_800_000_000);
+}
+
+@("chosen-username fields and identity display survive BSON, old rows read as defaults")
+unittest {
+    User user;
+    user.id = parseUUID("22222222-2222-2222-2222-222222222222");
+    user.usernameChosen = true;
+    user.usernameChangedAt = SysTime(unixTimeToStdTime(1_800_000_000));
+    user.previousUsernames = [PreviousUsername("Octocat", "octocat", SysTime(unixTimeToStdTime(1_802_592_000)), true)];
+    user.recordOAuthLogin("github", "42", SysTime(unixTimeToStdTime(1_800_000_000)), "@octocat");
+    const restored = UserRepository.docFromBson(UserRepository.userToBson(user));
+    assert(restored.usernameChosen);
+    assert(restored.usernameChangedAt.toUnixTime == 1_800_000_000);
+    assert(restored.previousUsernames.length == 1);
+    assert(restored.previousUsernames[0].name == "Octocat" && restored.previousUsernames[0].nameKey == "octocat");
+    assert(restored.previousUsernames[0].heldUntil.toUnixTime == 1_802_592_000 && restored.previousUsernames[0].nickServGrouped);
+    assert(restored.oauthIdentities[0].display == "@octocat");
+
+    User blank;
+    blank.id = user.id;
+    const never = UserRepository.docFromBson(UserRepository.userToBson(blank));
+    assert(never.usernameChangedAt == SysTime.init, "never renamed stays never");
+
+    auto legacy = Bson([
+        "id": Bson(user.id.toString()), "username": Bson("old"), "email": Bson(""), "passwordHash": Bson(""),
+        "oauthIdentities": Bson([Bson(["provider": Bson("github"), "subject": Bson("1")])])
+    ]);
+    const old = UserRepository.docFromBson(legacy);
+    assert(!old.usernameChosen && old.usernameChangedAt == SysTime.init && old.previousUsernames.length == 0);
+    assert(old.oauthIdentities.length == 1 && old.oauthIdentities[0].display == "");
+    assert(heldNameKey("OcTo-Cat[]") == "octo-cat[]");
 }
 
 /**

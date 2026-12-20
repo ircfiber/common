@@ -1,7 +1,8 @@
 module ircfiber.models.user;
 
 import std.uuid;
-import std.datetime : DateTime, SysTime, Clock, unixTimeToStdTime;
+import std.algorithm.searching : any, startsWith;
+import std.datetime : DateTime, SysTime, Clock, days, unixTimeToStdTime;
 import vibe.data.json;
 import vibe.data.bson;
 
@@ -19,7 +20,32 @@ struct OAuthIdentity {
     /// Completed social logins through this identity; the link or signup
     /// that created it counts as the first.
     long useCount;
+    /// The identity as its owner knows it: `@octocat` for GitHub, GitLab
+    /// and Codeberg, the IdP's `preferred_username` for org providers,
+    /// otherwise the provider email. Refreshed at every sign-in through
+    /// this identity; "" for identities stored before it existed.
+    string display;
 }
+
+/// A username the account gave up in a self-service rename, held for the
+/// account until `heldUntil`: website sign-up refuses it and the bouncer
+/// still accepts it as a login.
+struct PreviousUsername {
+    string name;
+    /// `name` lowered with ASCII folding (`asciiLowerStr`); the lookup key.
+    string nameKey;
+    SysTime heldUntil;
+    /// The rename moved the NickServ account, so `name` is still a grouped
+    /// alias of this account and the hold sweep may DROP it. False: the hold
+    /// only blocks website sign-up and keeps the bouncer login.
+    bool nickServGrouped;
+}
+
+/// Self-service renames: at most one per this many days.
+enum USERNAME_RENAME_INTERVAL_DAYS = 30;
+/// Days the previous username stays held for its account after a rename.
+enum USERNAME_HOLD_DAYS = 30;
+
 /// User account
 struct User {
     /// The user ID
@@ -67,20 +93,51 @@ struct User {
     SysTime createdAt;
     /// IP history (de-duplicated list of login IPs)
     string[] loginIps;
+    /// The owner picked this username: set by the sign-up claim step, the
+    /// Apple username step, "Keep" on the banner and any self-service
+    /// rename. Missing key reads as false.
+    bool usernameChosen = false;
+    /// Last self-service rename that counted against the rename interval;
+    /// `SysTime.init` = never.
+    SysTime usernameChangedAt;
+    /// Usernames given up in self-service renames, held until they expire.
+    PreviousUsername[] previousUsernames;
+
+    /// An account whose name was derived from a social sign-up and never
+    /// confirmed gets one rename that does not start the interval.
+    bool usernameFreeRename() const {
+        return provisionedFrom.startsWith("oauth:") && !usernameChosen;
+    }
+
+    /// When the next self-service rename is allowed; `SysTime.init` = now.
+    SysTime usernameNextChangeAt() const {
+        if (usernameFreeRename() || usernameChangedAt == SysTime.init) return SysTime.init;
+        return usernameChangedAt + USERNAME_RENAME_INTERVAL_DAYS.days;
+    }
+
+    /// Whether unlinking (`provider`, `subject`) leaves the account a way to
+    /// sign in: a password or another linked identity.
+    bool canRemoveSignInMethod(string provider, string subject) const {
+        if (!oauthIdentities.any!(o => o.provider == provider && o.subject == subject)) return false;
+        return passwordHash.length > 0 || oauthIdentities.length > 1;
+    }
+
     /// Records one completed social login through (`provider`, `subject`):
     /// appends the identity when absent (`linkedAt`/`lastUsedAt` = `now`,
     /// `useCount` 1), otherwise bumps `lastUsedAt`/`useCount` and
     /// back-fills `linkedAt` for identities stored before usage tracking.
+    /// A non-empty `display` replaces the identity's stored one.
     /// In-place only; the caller persists with `UserRepository.update`.
-    void recordOAuthLogin(string provider, string subject, SysTime now) {
+    void recordOAuthLogin(string provider, string subject, SysTime now, string display = "") {
         foreach (ref o; oauthIdentities) {
             if (o.provider != provider || o.subject != subject) continue;
             if (o.linkedAt.toUnixTime() <= 0) o.linkedAt = now;
             o.lastUsedAt = now;
             o.useCount++;
+            if (display.length) o.display = display;
             return;
         }
-        oauthIdentities ~= OAuthIdentity(provider, subject, now, now, 1);
+        oauthIdentities ~= OAuthIdentity(provider, subject, now, now, 1, display);
     }
 
     /// Serialize to JSON
@@ -210,4 +267,57 @@ unittest {
     assert(restored.signupIp == "192.168.1.1");
     assert(restored.lastLoginIp == "10.0.0.1");
     assert(restored.loginIps == ["192.168.1.1", "10.0.0.1"]);
+}
+
+@("usernameFreeRename only for unconfirmed social sign-ups")
+unittest {
+    User u;
+    assert(!u.usernameFreeRename());
+    u.provisionedFrom = "nickserv:alice";
+    assert(!u.usernameFreeRename());
+    u.provisionedFrom = "oauth:github";
+    assert(u.usernameFreeRename());
+    u.usernameChosen = true;
+    assert(!u.usernameFreeRename());
+}
+
+@("usernameNextChangeAt is now when free or never renamed, else interval after the last rename")
+unittest {
+    import std.datetime : UTC;
+    User u;
+    assert(u.usernameNextChangeAt() == SysTime.init);
+    const at = SysTime(DateTime(2026, 12, 20, 10, 0, 0), UTC());
+    u.usernameChangedAt = at;
+    assert(u.usernameNextChangeAt() == at + 30.days);
+    u.provisionedFrom = "oauth:google";
+    assert(u.usernameFreeRename());
+    assert(u.usernameNextChangeAt() == SysTime.init, "the free rename is available now");
+    u.usernameChosen = true;
+    assert(u.usernameNextChangeAt() == at + 30.days);
+}
+
+@("canRemoveSignInMethod never removes the last way in")
+unittest {
+    User u;
+    u.oauthIdentities = [OAuthIdentity("github", "1")];
+    assert(!u.canRemoveSignInMethod("github", "1"), "only method");
+    assert(!u.canRemoveSignInMethod("google", "9"), "not linked");
+    u.passwordHash = "hash";
+    assert(u.canRemoveSignInMethod("github", "1"), "password remains");
+    u.passwordHash = "";
+    u.oauthIdentities ~= OAuthIdentity("google", "2");
+    assert(u.canRemoveSignInMethod("github", "1"), "another identity remains");
+    assert(!u.canRemoveSignInMethod("github", "2"), "provider and subject must match one identity");
+}
+
+@("recordOAuthLogin keeps the display current only when one is given")
+unittest {
+    User u;
+    const t0 = SysTime(unixTimeToStdTime(1_800_000_000));
+    u.recordOAuthLogin("github", "42", t0, "@octocat");
+    assert(u.oauthIdentities[0].display == "@octocat");
+    u.recordOAuthLogin("github", "42", t0);
+    assert(u.oauthIdentities[0].display == "@octocat", "an empty display keeps the stored one");
+    u.recordOAuthLogin("github", "42", t0, "@octo-cat");
+    assert(u.oauthIdentities[0].display == "@octo-cat" && u.oauthIdentities[0].useCount == 3);
 }

@@ -118,6 +118,36 @@ final class FriendRepository {
         } catch (Exception e) {
             logWarn("Failed to create friends list index: %s", e.msg);
         }
+        try {
+            collection.createIndex(Bson(["nickKey": Bson(1)]));
+        } catch (Exception e) {
+            logWarn("Failed to create friends nickKey index: %s", e.msg);
+        }
+    }
+
+    /// Every user's friend rows for `nickKey` (`friendNickKey`), on any network.
+    FriendRecord[] findByNickKey(string nickKey) @trusted {
+        FriendRecord[] friends;
+        foreach (doc; collection.find(Bson(["nickKey": Bson(nickKey)])))
+            friends ~= FriendRecord.fromBson(doc);
+        return friends;
+    }
+
+    /// Points friend row `id` at `newNick` (and `newAccount` when non-empty),
+    /// after the friend renamed. When the row's owner already has `newNick`
+    /// on that network, the old row is a duplicate and is deleted instead;
+    /// returns false then.
+    bool moveNick(string id, string newNick, string newAccount) @trusted {
+        auto set = Bson(["nick": Bson(newNick), "nickKey": Bson(friendNickKey(newNick))]);
+        if (newAccount.length) set["account"] = Bson(newAccount);
+        try {
+            collection.updateOne(Bson(["_id": Bson(id)]), Bson(["$set": set]));
+        } catch (Exception e) {
+            if (!e.msg.canFind("E11000")) throw e;
+            collection.deleteOne(Bson(["_id": Bson(id)]));
+            return false;
+        }
+        return true;
     }
 
     FriendRecord[] listByUser(string userId) @trusted {
