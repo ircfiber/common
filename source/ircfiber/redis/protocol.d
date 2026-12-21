@@ -175,6 +175,19 @@ struct RedisKeys {
     /// are pruned by the reader.
     static string wsClients() { return "irc:ws:clients"; }
 
+    /// Per-account last-client-away lease set: a sorted set scored by member
+    /// expiry (unix ms in Redis server TIME, never a client clock), counting
+    /// every live session that keeps the account "connected" for Messenger
+    /// away purposes. Members are `w:<connectionId>` (active web socket),
+    /// `i:<connectionId>` (idle web socket) and `b:<sessionId>` (attached
+    /// bouncer client, app clients included). A zero-score `seen` sentinel
+    /// marks initialised tracking so an observed final departure (only the
+    /// sentinel left) differs from absent/uninitialised tracking (no key):
+    /// absence must never read as "everyone disconnected". The engine
+    /// samples this set; the gateway web sockets and the bouncer renew
+    /// their own members. See `ircfiber.redis.away_leases` for the scripts.
+    static string awayClients(string userId) { return "irc:away:clients:" ~ userId; }
+
     /// Per-user bouncer event trail (LPUSH, capped 50, 90-day TTL).
     static string bncAudit(string userId) { return "irc:bnc:audit:" ~ userId; }
 

@@ -54,10 +54,11 @@ unittest {
     auto redis = isolatedTestRedis("FiberNicks.publish");
     if (redis is null) return;
     const key = "irc:fibernick:irc.example.test:oak";
-    scope (exit) {
+    void dropKey() {
         try redis.getDb().del(key);
         catch (Exception) {}
     }
+    scope (exit) dropKey();
     string userId, networkId;
     assert(!lookupFiberNick(redis, "irc.example.test", "Oak", userId, networkId));
     publishFiberNick(redis, "IRC.Example.Test.", "OAK", "user-1", "net-1");
