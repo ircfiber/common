@@ -120,6 +120,10 @@ immutable string[] TEXT_SIZE_VALUES = ["s", "m", "l", "xl", "xxl"];
 bool isChatScalePct(long v) @safe pure nothrow @nogc { return v >= 80 && v <= 140 && v % 5 == 0; }
 /// The boolean account display prefs, in wire order.
 immutable string[] DISPLAY_BOOL_PREFS = ["showUserIcons", "monospaceFont", "enlargeEmoji", "coloriseMentions", "formatColors", "showTimestamps"];
+/// `messengerArrival` values: how an unread Messenger DM first presents
+/// (`flash` pulses the chip, `badge` holds a steady marker, `open` pops the
+/// window on desktop when there is room).
+immutable string[] MESSENGER_ARRIVALS = ["flash", "open", "badge"];
 /// Device profiles kept per account (web browsers and app installs); creating one past this
 /// drops the least recently seen web profile, or the least recently seen of any kind when none is web.
 enum MAX_DEVICE_PROFILES = 40;
@@ -189,6 +193,8 @@ immutable ClientPrefSpec[] CLIENT_PREFS = [
     ClientPrefSpec("peopleSort", ClientPrefKind.enum_, ["recent", "name", "online"]),
     ClientPrefSpec("liquidGlass", ClientPrefKind.bool_),
     ClientPrefSpec("liquidGlassControls", ClientPrefKind.bool_),
+    ClientPrefSpec("messengerMessageSound", ClientPrefKind.bool_),
+    ClientPrefSpec("messengerPresenceSound", ClientPrefKind.bool_),
 ];
 
 /// One client install's own display, member-list and web client settings
@@ -624,6 +630,25 @@ struct UserPreferences {
         return hubRailOrderSet ? stringArrayJson(hubRailOrder) : Json(null);
     }
 
+    /// How an unread Messenger DM first presents (`MESSENGER_ARRIVALS`):
+    /// `flash` pulses the chip three times, `badge` holds a steady marker,
+    /// `open` pops the window on desktop when there is room.
+    /// POST /api/me/messenger-prefs, fanned out as a `messengerPrefs` pref_update.
+    string messengerArrival = "flash";
+    /// Whether the engine sets IRC away once the last Fiber session and
+    /// attached bouncer client leave. False opts the account out; a manual
+    /// away message always survives regardless.
+    bool markAwayWhenClosed = true;
+
+    /// `{arrival, markAwayWhenClosed}`: the `messengerPrefs` object of
+    /// GET /api/me, `stat_user` and the pref_update fanout.
+    Json messengerPrefsJson() const {
+        auto j = Json.emptyObject;
+        j["arrival"] = Json(messengerArrival);
+        j["markAwayWhenClosed"] = Json(markAwayWhenClosed);
+        return j;
+    }
+
     /// IRCCloud-style ignore masks (nick!user@host globs), synced across
     /// devices. One global list (deliberate deviation from IRCCloud's
     /// per-connection scoping) — matches the frontend's single storage key.
@@ -768,6 +793,8 @@ struct UserPreferences {
         j["hubFolders"] = hubFolders is null ? Json.emptyArray : serializeToJson(hubFolders);
         j["hubFooter"] = hubFooterJson();
         j["hubRailOrder"] = hubRailOrderJson();
+        j["messengerArrival"] = Json(messengerArrival);
+        j["markAwayWhenClosed"] = Json(markAwayWhenClosed);
         j["ignores"] = ignores is null ? Json.emptyArray : serializeToJson(ignores);
         auto bp = Json.emptyObject;
         foreach (k, v; bufferPrefs)
@@ -931,6 +958,22 @@ struct UserPreferences {
                 p.hubRailOrderSet = true;
             } else if (hr.type != Json.Type.null_) {
                 logFieldInvalid(userId, "hubRailOrder", hr.type, "array or null");
+                needsRepair = true;
+            }
+        }
+        if (auto ma = "messengerArrival" in json) {
+            if (ma.type == Json.Type.string && MESSENGER_ARRIVALS.canFind(ma.get!string))
+                p.messengerArrival = ma.get!string;
+            else {
+                logFieldInvalid(userId, "messengerArrival", ma.type, "one of flash, open, badge");
+                needsRepair = true;
+            }
+        }
+        if (auto mc = "markAwayWhenClosed" in json) {
+            if (mc.type == Json.Type.bool_)
+                p.markAwayWhenClosed = mc.get!bool;
+            else {
+                logFieldInvalid(userId, "markAwayWhenClosed", mc.type, "bool");
                 needsRepair = true;
             }
         }
@@ -1436,6 +1479,33 @@ Json sanitizeClientPrefs(Json stored, out bool bad) {
     }
     if (kept != stored.length) bad = true;
     return clean;
+}
+
+/// Validates a POST /api/me/messenger-prefs body without applying it.
+/// Returns "" when valid, else the 400 error text (`invalid_messenger_prefs`
+/// on the wire). Accepts a nonempty partial object of just `arrival` (one of
+/// `MESSENGER_ARRIVALS`) and `markAwayWhenClosed` (boolean); unknown keys
+/// and invalid values are rejected. `any` is true when a recognised key is
+/// present. Callers patch only the supplied fields.
+string checkMessengerPrefsPatch(Json patch, out bool any) {
+    if (patch.type != Json.Type.object)
+        return "body must be an object";
+    foreach (string k, v; patch) {
+        if (k == "arrival") {
+            any = true;
+            if (v.type != Json.Type.string || !MESSENGER_ARRIVALS.canFind(v.get!string))
+                return "arrival must be one of flash, open, badge";
+        } else if (k == "markAwayWhenClosed") {
+            any = true;
+            if (v.type != Json.Type.bool_)
+                return "markAwayWhenClosed must be boolean";
+        } else {
+            return "unknown preference: " ~ k;
+        }
+    }
+    if (!any)
+        return "no messenger pref provided";
+    return "";
 }
 
 /// Whether `s` is a stored device name (`DEVICE_NAME_HEADER` or a rename):
@@ -2453,6 +2523,63 @@ unittest {
     const clean = sanitizeHubRailOrder(parseJsonString(`["voice", "nope", "voice", 7, "fund"]`));
     assert(clean == ["voice", "fund"]);
     assert(sanitizeHubRailOrder(Json.emptyObject).length == 0);
+}
+
+@("messengerPrefs defaults, round-trips, repairs and validates partial patches")
+unittest {
+    UserPreferences prefs;
+    assert(prefs.messengerArrival == "flash", "arrival starts on flash");
+    assert(prefs.markAwayWhenClosed, "away-on-close starts enabled");
+    const wire = prefs.messengerPrefsJson();
+    assert(wire["arrival"].get!string == "flash");
+    assert(wire["markAwayWhenClosed"].get!bool == true);
+    assert(prefs.toJson()["messengerArrival"].get!string == "flash");
+    assert(prefs.toJson()["markAwayWhenClosed"].get!bool == true);
+
+    prefs.messengerArrival = "open";
+    prefs.markAwayWhenClosed = false;
+    const back = UserPreferences.fromJson(prefs.toJson()).prefs;
+    assert(back.messengerArrival == "open");
+    assert(!back.markAwayWhenClosed);
+    assert(back.messengerPrefsJson()["arrival"].get!string == "open");
+
+    // Stored blobs without the fields keep the launch defaults.
+    auto legacyJson = UserPreferences.init.toJson();
+    legacyJson.remove("messengerArrival");
+    legacyJson.remove("markAwayWhenClosed");
+    const legacy = UserPreferences.fromJson(legacyJson);
+    assert(!legacy.needsRepair, "absent messenger fields are not damage");
+    assert(legacy.prefs.messengerArrival == "flash");
+    assert(legacy.prefs.markAwayWhenClosed);
+
+    // Malformed stored values heal to the defaults.
+    const badArrival = UserPreferences.fromJson(parseJsonString(`{"messengerArrival": "sometimes"}`));
+    assert(badArrival.needsRepair);
+    assert(badArrival.prefs.messengerArrival == "flash");
+    const badType = UserPreferences.fromJson(parseJsonString(`{"messengerArrival": 7, "markAwayWhenClosed": "yes"}`));
+    assert(badType.needsRepair);
+    assert(badType.prefs.messengerArrival == "flash");
+    assert(badType.prefs.markAwayWhenClosed);
+
+    // Patch validation: nonempty partial objects of just the known keys.
+    bool any;
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"arrival": "badge"}`), any) == "" && any);
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"markAwayWhenClosed": false}`), any) == "" && any);
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"arrival": "open", "markAwayWhenClosed": true}`), any) == "" && any);
+    assert(checkMessengerPrefsPatch(parseJsonString(`{}`), any) == "no messenger pref provided");
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"arrival": "sometimes"}`), any) == "arrival must be one of flash, open, badge");
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"arrival": 7}`), any).length > 0);
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"markAwayWhenClosed": "yes"}`), any) == "markAwayWhenClosed must be boolean");
+    assert(checkMessengerPrefsPatch(parseJsonString(`{"arrive": "flash"}`), any) == "unknown preference: arrive");
+    assert(checkMessengerPrefsPatch(parseJsonString(`[]`), any) == "body must be an object");
+
+    // The new sound toggles validate as booleans alongside the older keys.
+    bool soundAny;
+    string soundField;
+    assert(checkClientPrefsPatch(parseJsonString(`{"messengerMessageSound": true}`), soundAny, soundField) == "" && soundAny);
+    assert(checkClientPrefsPatch(parseJsonString(`{"messengerPresenceSound": false}`), soundAny, soundField) == "" && soundAny);
+    assert(checkClientPrefsPatch(parseJsonString(`{"messengerMessageSound": "loud"}`), soundAny, soundField).length > 0
+        && soundField == "messengerMessageSound");
 }
 
 @("prefsRepo.load self-heals a corrupt blob by deleting the key")
