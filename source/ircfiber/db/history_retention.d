@@ -123,14 +123,22 @@ final class HistoryRetentionRepository {
     /// of historical donor reconciliation. Pro rows may be seeded beforehand.
     HistoryPolicy initializeExistingPolicy(string ownerId, bool manualPro,
             bool donorPro, long nowMs) {
+        return initializeExistingPolicy(ownerId, manualPro, donorPro, false, nowMs);
+    }
+
+    /// Apple seeding mirrors donor seeding: a granted row is Pro with migration
+    /// grace, never an immediate Normal cut. Only a fully ungranted seed still
+    /// waits on historical donor reconciliation.
+    HistoryPolicy initializeExistingPolicy(string ownerId, bool manualPro,
+            bool donorPro, bool applePro, long nowMs) {
         validateOwner(ownerId); validateClock(nowMs);
         auto state = loadInstallationState();
         requirePrepared(state);
-        if (!manualPro && !donorPro && !state.donorReconciliationComplete)
+        if (!manualPro && !donorPro && !applePro && !state.donorReconciliationComplete)
             fail(HistoryRetentionFailure.reconciliationRequired);
         HistoryPolicy policy;
         policy.ownerId = ownerId;
-        policy.manualPro = manualPro; policy.donorPro = donorPro;
+        policy.manualPro = manualPro; policy.donorPro = donorPro; policy.applePro = applePro;
         policy.legacyPublicThroughMs = state.legacyPublicFloor();
         if (!policy.pro) {
             policy.noticeAtMs = nowMs;
@@ -164,12 +172,13 @@ final class HistoryRetentionRepository {
             && replacement.expiredThroughMs >= expected.expiredThroughMs
             && replacement.legacyPublicThroughMs >= expected.legacyPublicThroughMs);
         const grantsChanged = expected.manualPro != replacement.manualPro
-            || expected.donorPro != replacement.donorPro;
+            || expected.donorPro != replacement.donorPro
+            || expected.applePro != replacement.applePro;
         if (grantsChanged) {
             validateClock(nowMs);
             // Validate the complete transition, not just a plausible new tier.
             requireInput(expected.withGrants(replacement.manualPro, replacement.donorPro,
-                nowMs, replacement.expiredThroughMs) == replacement);
+                replacement.applePro, nowMs, replacement.expiredThroughMs) == replacement);
         } else {
             requireInput(replacement.revision == expected.revision);
             if (replacement.normalFromMs != expected.normalFromMs) {
@@ -185,16 +194,37 @@ final class HistoryRetentionRepository {
         if (expected.pro != replacement.pro || expected.normalFromMs != replacement.normalFromMs)
             fields["refreshPending"] = Bson(true);
         auto predicate = encodePolicy(expected);
+        // Legacy rows predate the Apple bit (and may predate strict grant
+        // presence): an expected-clear grant also matches a missing field, so
+        // old rows stay CAS-addressable. Malformed present values never match.
+        Bson[] absentOk;
+        foreach (i, name; ["manualPro", "donorPro", "applePro"]) {
+            const clear = i == 0 ? !expected.manualPro
+                : i == 1 ? !expected.donorPro : !expected.applePro;
+            if (!clear) continue;
+            predicate.remove(name);
+            absentOk ~= Bson(["$or": Bson([Bson([name: Bson(false)]),
+                Bson([name: Bson(["$exists": Bson(false)])])])]);
+        }
+        if (absentOk.length) predicate["$and"] = Bson(absentOk);
         predicate["noticeIssuancePending"] = Bson(["$exists": Bson(false)]);
         return updateOne(policies, predicate, Bson(["$set": fields]), false);
     }
 
     /// All grant callers should derive the transition here, rather than
     /// constructing a new deadline or floor independently.
+    /// The short overload preserves an independently owned Apple grant;
+    /// manual/donor reconcilers must never clear or set it as a side effect.
     bool compareAndSwapGrants(HistoryPolicy expected, bool manualPro,
             bool donorPro, long nowMs, long dueCutThroughMs = -1) {
+        return compareAndSwapGrants(expected, manualPro, donorPro,
+            expected.applePro, nowMs, dueCutThroughMs);
+    }
+
+    bool compareAndSwapGrants(HistoryPolicy expected, bool manualPro,
+            bool donorPro, bool applePro, long nowMs, long dueCutThroughMs = -1) {
         return compareAndSwapPolicy(expected,
-            expected.withGrants(manualPro, donorPro, nowMs, dueCutThroughMs), nowMs);
+            expected.withGrants(manualPro, donorPro, applePro, nowMs, dueCutThroughMs), nowMs);
     }
 
     /// Historical reconciliation may seed a missing Pro row or change a grant
@@ -472,8 +502,10 @@ package HistoryPolicy decodePolicy(Bson doc, string ownerId) {
     }
     HistoryPolicy policy;
     policy.ownerId = ownerId;
-    policy.manualPro = strictBool(doc, "manualPro");
-    policy.donorPro = strictBool(doc, "donorPro");
+    // Absent legacy grant bits read as clear; a present bit must be strict bool.
+    policy.manualPro = optionalGrant(doc, "manualPro");
+    policy.donorPro = optionalGrant(doc, "donorPro");
+    policy.applePro = optionalGrant(doc, "applePro");
     policy.revision = strictLong(doc, "revision");
     policy.noticeAtMs = strictLong(doc, "noticeAtMs");
     policy.normalFromMs = strictLong(doc, "normalFromMs");
@@ -483,8 +515,13 @@ package HistoryPolicy decodePolicy(Bson doc, string ownerId) {
     catch (HistoryRetentionException) { fail(HistoryRetentionFailure.malformed); }
     return policy;
 }
+private bool optionalGrant(const Bson doc, string field) {
+    if (!has(doc, field)) return false;
+    return strictBool(doc, field);
+}
 private Bson policyFields(HistoryPolicy policy) {
     return Bson(["manualPro": Bson(policy.manualPro), "donorPro": Bson(policy.donorPro),
+        "applePro": Bson(policy.applePro),
         "revision": Bson(policy.revision), "noticeAtMs": Bson(policy.noticeAtMs),
         "normalFromMs": Bson(policy.normalFromMs), "expiredThroughMs": Bson(policy.expiredThroughMs),
         "legacyPublicThroughMs": Bson(policy.legacyPublicThroughMs)]);
@@ -516,6 +553,34 @@ unittest {
     assertThrown!HistoryRetentionException(decodePolicy(doc, "22222222-2222-4222-8222-222222222222"));
     policy.normalFromMs = 1;
     assertThrown!HistoryRetentionException(validatePolicy(policy));
+}
+
+unittest {
+    import std.exception : assertThrown;
+    // Legacy rows predate the Apple bit: absence reads clear, malformed rejects.
+    enum owner = "33333333-3333-4333-8333-333333333333";
+    HistoryPolicy legacy = HistoryPolicy(owner);
+    legacy.donorPro = true;
+    auto doc = encodePolicy(legacy);
+    doc.remove("applePro");
+    auto decoded = decodePolicy(doc, owner);
+    assert(!decoded.applePro && decoded.donorPro && decoded.manualPro == false && decoded.pro);
+    doc.remove("manualPro");
+    doc.remove("donorPro");
+    assert(!decodePolicy(doc, owner).pro);
+    doc = encodePolicy(legacy);
+    doc["applePro"] = Bson("yes");
+    assertThrown!HistoryRetentionException(decodePolicy(doc, owner));
+    doc = encodePolicy(legacy);
+    doc["applePro"] = Bson(1);
+    assertThrown!HistoryRetentionException(decodePolicy(doc, owner));
+    doc = encodePolicy(legacy);
+    doc["manualPro"] = Bson(null);
+    assertThrown!HistoryRetentionException(decodePolicy(doc, owner));
+    // Round-trips always persist all three bits, never dropping an unrelated one.
+    HistoryPolicy granted = HistoryPolicy(owner);
+    granted.applePro = true;
+    assert(decodePolicy(encodePolicy(granted), owner).applePro);
 }
 
 unittest {

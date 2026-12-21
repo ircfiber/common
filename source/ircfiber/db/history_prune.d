@@ -198,6 +198,7 @@ final class HistoryGrantJob {
     private HistoryPolicy proposed;
     private bool manualPro;
     private bool donorPro;
+    private bool applePro;
     private long nowMs;
     private HistorySizeWalk walk = HistorySizeWalk.init;
     private bool initialized;
@@ -205,13 +206,21 @@ final class HistoryGrantJob {
     private bool finished;
     private bool accepted;
 
+    /// The short form preserves an independently owned Apple grant; donor and
+    /// admin callers must never clear or set it as a side effect.
     this(MongoDatabase db, HistoryPolicy snapshot, bool manual, bool donor, long clockMs) {
+        this(db, snapshot, manual, donor, snapshot.applePro, clockMs);
+    }
+
+    this(MongoDatabase db, HistoryPolicy snapshot, bool manual, bool donor,
+            bool apple, long clockMs) {
         requireClock(clockMs);
         database = db;
         policies = new HistoryRetentionRepository(db);
         expected = snapshot;
         manualPro = manual;
         donorPro = donor;
+        applePro = apple;
         nowMs = clockMs;
     }
 
@@ -229,19 +238,52 @@ final class HistoryGrantJob {
             auto current = policies.loadPolicy(expected.ownerId);
             if (current.isNull) fail(HistoryRetentionFailure.unavailable);
             if (current.get != expected) return finished = true;
-            needsWalk = !expected.pro && (manualPro || donorPro) && expected.due(nowMs);
+            needsWalk = !expected.pro && (manualPro || donorPro || applePro) && expected.due(nowMs);
             if (needsWalk) walk = HistorySizeWalk(expected, nowMs);
             initialized = true;
         }
         if (needsWalk && state.maintenancePaused) fail(HistoryRetentionFailure.unavailable);
         if (needsWalk && !walk.advance(database)) return false;
-        proposed = expected.withGrants(manualPro, donorPro, nowMs,
+        proposed = expected.withGrants(manualPro, donorPro, applePro, nowMs,
             needsWalk ? walk.cutoff : -1);
         if (state.maintenancePaused && proposed.expiredThroughMs > expected.expiredThroughMs)
             fail(HistoryRetentionFailure.unavailable);
         accepted = policies.compareAndSwapPolicy(expected, proposed, nowMs);
         return finished = true;
     }
+}
+
+/// Durable Apple IAP grant projection for the StoreKit reconciler (G/storekit).
+/// Runs the standard grant job — revision fencing, due-cut size walk over the
+/// exact snapshot, single CAS — to completion: true means the requested Apple
+/// state is durable, false means a concurrent grant won and the caller must
+/// reload policy and retry. A missing policy with apple=false is a no-op true
+/// (Normal provisioning belongs to its coordinator); with apple=true the row
+/// is seeded Pro under the same migration gating as donor seeding. Only loss
+/// of the last of manual/donor/apple starts the 14-day grace; pruned history
+/// is never restored. Manual/donor bits are preserved, never set or cleared.
+/// Throws unavailable/invalidInput/malformed fail-closed; advances one bounded
+/// page per internal turn, so sweeps reconciling many accounts should yield
+/// between accounts, not inside this call.
+bool applyAppleProGrant(MongoDatabase db, string ownerId, bool applePro, long nowMs) {
+    if (nowMs <= 0 || nowMs > long.max - NORMAL_WINDOW_MS)
+        fail(HistoryRetentionFailure.invalidInput);
+    auto policies = new HistoryRetentionRepository(db);
+    foreach (_; 0 .. 16) {
+        auto snapshot = policies.loadPolicy(ownerId);
+        if (snapshot.isNull) {
+            if (!applePro) return true;
+            policies.initializeExistingPolicy(ownerId, false, false, applePro, nowMs);
+            continue;
+        }
+        auto expected = snapshot.get;
+        if (expected.applePro == applePro) return true;
+        auto job = new HistoryGrantJob(db, expected, expected.manualPro,
+            expected.donorPro, applePro, nowMs);
+        while (!job.advance()) {}
+        if (job.applied) return true;
+    }
+    return false;
 }
 
 private HistoryRetentionState requireActive(HistoryRetentionRepository repository, bool allowPaused = false) {
