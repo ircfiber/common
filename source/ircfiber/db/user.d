@@ -34,31 +34,42 @@ final class UserRepository {
      * `id_1` backs every by-id lookup and the device fleet's owner join.
      */
     private void ensureIndexes() @trusted {
-        try {
-            AppMongoConnection.getDb().runCommandChecked(Bson([
-                "createIndexes": Bson("users"),
-                "indexes": Bson([Bson([
-                    "key": Bson(["username": Bson(1)]),
-                    "name": Bson("username_ci_unique"),
-                    "unique": Bson(true),
-                    "collation": Bson(["locale": Bson("en"), "strength": Bson(2)])
-                ])])
-            ]));
-        } catch (Exception e) {
-            logWarn("users username_ci_unique index: %s", e.msg);
+        // Requests construct repositories freely, and each command is a round
+        // trip even when the index exists: once per thread and database, or
+        // until every one of them went through.
+        static string indexed;
+        if (indexed == AppMongoConnection.name()) return;
+        bool complete = true;
+        void failed(string index, Exception e) {
+            complete = false;
+            logWarn("users %s index: %s", index, e.msg);
         }
+        try {
+            // Built field by field: the command name must come first, and an
+            // associative-array literal has no order.
+            auto command = Bson.emptyObject;
+            command["createIndexes"] = Bson("users");
+            command["indexes"] = Bson([Bson([
+                "key": Bson(["username": Bson(1)]),
+                "name": Bson("username_ci_unique"),
+                "unique": Bson(true),
+                "collation": Bson(["locale": Bson("en"), "strength": Bson(2)])
+            ])]);
+            AppMongoConnection.getDb().runCommandChecked(command);
+        } catch (Exception e) failed("username_ci_unique", e);
         try collection.createIndex(Bson(["bncToken": Bson(1)]));
-        catch (Exception e) logWarn("users bncToken index: %s", e.msg);
+        catch (Exception e) failed("bncToken", e);
         try collection.createIndex(Bson(["id": Bson(1)]));
-        catch (Exception e) logWarn("users id index: %s", e.msg);
+        catch (Exception e) failed("id", e);
         try {
             IndexOptions o;
             o.unique = true;
             o.sparse = true;
             collection.createIndex(Bson(["oauthIdentities.provider": Bson(1), "oauthIdentities.subject": Bson(1)]), o);
-        } catch (Exception e) logWarn("users oauthIdentities index: %s", e.msg);
+        } catch (Exception e) failed("oauthIdentities", e);
         try collection.createIndex(Bson(["previousUsernames.nameKey": Bson(1)]));
-        catch (Exception e) logWarn("users previousUsernames index: %s", e.msg);
+        catch (Exception e) failed("previousUsernames", e);
+        if (complete) indexed = AppMongoConnection.name();
     }
 
     /// Finds a user by username.

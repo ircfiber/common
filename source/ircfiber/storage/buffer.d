@@ -314,6 +314,10 @@ final class BufferManager {
         enum KEY_PREFIX = "scrollback:";
         enum TTL_DAYS = 30;
         static immutable string[] UNREAD_COMMANDS = ["PRIVMSG", "NOTICE", "INVITE", "WALLOPS"];
+        /// Rows an unread tail reads first; it widens only while none is old enough to stop at.
+        enum UNREAD_WINDOW = 64;
+        /// Server clocks disagree: how far a row's time may lag behind one stored before it.
+        enum ROW_CLOCK_SKEW_MS = 5 * 60_000;
         // Dedup-set key namespace: `dedup:<networkId>:<channel>`.
         //
         // Each buffer has a paired Redis SET holding the dedup key (msgid
@@ -722,7 +726,30 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         auto key = serverId.length
             ? KEY_PREFIX ~ serverId ~ ":" ~ networkId ~ ":" ~ norm
             : KEY_PREFIX ~ networkId ~ ":" ~ norm;
-        return _getRecentFiltered(key, historyView, limit, 0, afterTs, -1, false, true);
+        if (limit <= 0) return [];
+        auto db = redis.getDb();
+        const(ubyte[])[] rows;
+        // A full list is over a megabyte, and most buffers were read to the end.
+        for (long window = UNREAD_WINDOW;; window *= 4) {
+            rows = null;
+            bool reached;
+            foreach (raw; db.lrange!(ubyte[])(key, 0, min(window, MAX_SCROLLBACK) - 1)) {
+                rows ~= raw;
+                if (!reached) reached = isLiveRowBefore(raw, afterTs - ROW_CLOCK_SKEW_MS);
+            }
+            if (reached || rows.length < window || window >= MAX_SCROLLBACK) break;
+        }
+        return selectHotRows(rows, (Json m) => historyHotRowVisible(m, historyView),
+                             limit, 0, afterTs, -1, false, true);
+    }
+
+    /// Whether `raw` was stored live at or before `ts`. Rows are stored as they
+    /// arrive, so nothing beneath such a row is newer. A row without a time
+    /// proves nothing, nor does a CHATHISTORY one: those are pushed on top of
+    /// newer live ones.
+    private static bool isLiveRowBefore(const(ubyte)[] raw, long ts) @trusted {
+        long t;
+        return scanRowTimestamp(raw, t) && t > 0 && t <= ts && !(cast(const(char)[]) raw).canFind(`"chathistory"`);
     }
 
     /**
