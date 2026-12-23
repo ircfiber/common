@@ -1,31 +1,19 @@
-# ircfiber-common — Shared Library
+# IRC Fiber · Shared library
 
-**D library — inter-service contract for IRC Fiber.** The single source of truth between `site` (gateway) and `engine` (daemon). Portfolio analog for **shared Python packages** in microservices.
+This D library defines the messages, data models, and storage operations shared by the IRC Fiber gateway and [connection engine](https://github.com/ircfiber/engine).
 
-![D LDC 1.41](https://img.shields.io/badge/D-LDC%201.41-8B0000)
-![Dub](https://img.shields.io/badge/dub-library-8B0000)
-[![Hits](https://hits.dwyl.com/ircfiber/common.svg)](https://hits.dwyl.com/ircfiber/common)
+[Build and test](#build) · [Contributing](https://github.com/ircfiber/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/ircfiber/.github/blob/main/SECURITY.md)
 
-<p align="center"><a href="https://skillicons.dev"><img src="https://skillicons.dev/icons?i=d,py&perline=4" alt="Skills" /></a></p>
+## Contents
 
-## Why this matters for hiring
-
-At **National Services Group** and **Walmart** I owned shared `Python` packages that 6 brands/millions of users depended on. `common` is the same — `RedisKeys`, `NetworkStateSnapshot`, `ServerRegistry` — change it and both services must stay in sync.
+`RedisKeys`, `NetworkStateSnapshot`, `ServerRegistry` — change this package and both services must stay in sync.
 
 * **Contract:** `source/ircfiber/redis/protocol.d` — `RedisKeys`, `IRCCommand`, `ControlMessage`, `NetworkStateSnapshot`, `StateTTL`
 * **Models:** `source/ircfiber/models/*` — `IRCEvent`, `Message`, `Network`, `User`, `IRCChannel`
 * **Storage:** `source/ircfiber/db/*` (Mongo), `source/ircfiber/storage/*` (Redis buffer/dedup), `source/ircfiber/irc/*` (`ServerRegistry`, `ConnectionServer`, `EngineJanitor`)
 * **Outbound holder client:** `source/ircfiber/holder_client.d` — shared protocol-v1 client for the engine, Support and FiberEye; mirrored byte-for-byte in both consumers. HELLO's build identifier comes from `IRCFIBER_BUILD_SHORT` (default `dev`). The former engine-local module is removed, without a compatibility alias.
 
-Currently **duplicated inline** in `site/common` + `engine/common` (Option A) — simple, no `submodule` ceremony. Mirrors are synced by `site/scripts/sync-common.sh` and policed by `site/scripts/check-common-drift.sh --fetch` (fails CI on drift) plus `site/scripts/check-common-version.sh` (version + dep-string consistency).
-
-**Scale path:** Publish as versioned `dub` package:
-```sdl
-dependency "irc-fiber-common" version="~>0.3.1"  # git URL, Tag common-v0.3.x → bump
-```
-Then `site`/`engine` depend via version, not copy.
-
-Part of [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure) superproject — `git clone --recursive` gets it.
+The engine pins this repository as a Git submodule at `common/`. When changing a shared contract, check that existing consumers can read the new data before updating their pinned revisions.
 
 ## Reply and reaction history
 
@@ -90,8 +78,8 @@ dub test
 
 ## Links
 
-* Site: [ircfiber/site](https://github.com/ircfiber/site)
-* Engine: [ircfiber/engine](https://github.com/ircfiber/engine)
+* [IRC connection engine](https://github.com/ircfiber/engine)
+* IRC Fiber: [downloads](https://ircfiber.com/downloads) · [support](https://ircfiber.com/support)
 
 ## License
 
