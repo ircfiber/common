@@ -407,17 +407,20 @@ final class UserRepository {
         return rows;
     }
 
-    /// Negative denies access. The credential and its generation must come
+    /// Negative denies access. The credentials and their generation must come
     /// from one row so a concurrent admin revoke cannot authenticate stale proof.
-    long bncAccessEpoch(UUID id, string* token = null) {
+    long bncAccessEpoch(UUID id, string* token = null, string* passwordHash = null) {
         FindOptions opts;
         opts.limit = 1;
-        opts.projection = token is null ? Bson(["bncBlocked": Bson(1), "bncAccessEpoch": Bson(1)])
-            : Bson(["bncBlocked": Bson(1), "bncAccessEpoch": Bson(1), "bncToken": Bson(1)]);
+        auto fieldsWanted = Bson(["bncBlocked": Bson(1), "bncAccessEpoch": Bson(1)]);
+        if (token !is null) fieldsWanted["bncToken"] = Bson(1);
+        if (passwordHash !is null) fieldsWanted["passwordHash"] = Bson(1);
+        opts.projection = fieldsWanted;
         foreach (doc; collection.find(Bson(["id": Bson(id.toString())]), opts)) {
             auto fields = doc.get!(Bson[string]);
             if (auto blocked = "bncBlocked" in fields) if (blocked.get!bool) return -1;
             if (token !is null) if (auto value = "bncToken" in fields) *token = value.get!string;
+            if (passwordHash !is null) if (auto value = "passwordHash" in fields) *passwordHash = value.get!string;
             if (auto epoch = "bncAccessEpoch" in fields) return epoch.get!long;
             return 0;
         }
@@ -439,8 +442,9 @@ final class UserRepository {
     /// Deletes a user by ID.
     void deleteById(UUID id) {
         import ircfiber.db.bnc_certificates : deleteOwnerCertificates;
-        collection.deleteOne(["id": id.toString()]);
+        // The account goes last: if this throws, there is still one to retry from.
         deleteOwnerCertificates(id.toString());
+        collection.deleteOne(["id": id.toString()]);
     }
 
     /// Counts all users.
