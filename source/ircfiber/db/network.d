@@ -9,10 +9,12 @@ import vibe.data.bson;
 import vibe.data.json;
 import vibe.core.log;
 import ircfiber.models.network;
+import ircfiber.bnc_settings : BncModuleSettings;
 import ircfiber.services.config : decodeStoredServicesConfig, ServicesConfig;
 import ircfiber.irc.routing_policy : RoutingPreferences, routingPreferencesFromJson;
 import ircfiber.irc.ipv6 : generateIpv6Iid, validIpv6Iid;
 import ircfiber.db.mongo;
+import ircfiber.db.bnc_certificates : deleteNetworkCertificates;
 import ircfiber.db.history_network_deletion : fenceHistoryNetworkForDeletion,
     historyNetworkSaveUpdatesExisting, historyNetworkDeletionOwner;
 import ircfiber.storage.redis : RedisStorage;
@@ -681,6 +683,8 @@ final class NetworkRepository {
             return Bson.fromJson(cfg.bncAlternateServersJson());
         else static if (field == "bncPlayback")
             return Bson.fromJson(cfg.bncPlayback.toJson());
+        else static if (field == "bncModules")
+            return Bson.fromJson(cfg.bncModules.toJson());
         else static if (field == "bncChannelKeys" || field == "bncChannelDefaultModes")
             return Bson.fromJson(encodeBncStringMap(value));
         else static if (field == "routing")
@@ -705,6 +709,7 @@ final class NetworkRepository {
             "disabledChannels": configField!"disabledChannels"(config),
             "channelOrder": configField!"channelOrder"(config),
             "bncPlayback": configField!"bncPlayback"(config),
+            "bncModules": configField!"bncModules"(config),
             "bncPerformState": configField!"bncPerformState"(config)
         ]);
         static foreach (field; BNC_CONTROL_NETWORK_FIELDS) fields[field] = configField!field(config);
@@ -914,6 +919,15 @@ final class NetworkRepository {
         command["deletes"] = Bson([Bson(["q": Bson(["id": Bson(id.toString()),
             "userId": Bson(ownerId)]), "limit": Bson(1)])]);
         runNetworkMutation(writer, command);
+        // Per-device BNC views are keyed by immutable network id (see
+        // site/backend/.../bnc/device_views.d for the shared contract);
+        // network removal drops every row on it. Best-effort: the confirmed
+        // networks delete above already succeeded, so a views failure only
+        // orphans filter/cursor rows for this network, never user data.
+        try AppMongoConnection.getDb()["bnc_device_views"]
+            .deleteMany(Bson(["network": Bson(id.toString())]));
+        catch (Exception e) logWarn("networks device views cleanup unavailable: %s", e.msg);
+        deleteNetworkCertificates(id.toString());
     }
 
     /// Serializes a NetworkConfig array to a JSON array.
@@ -963,6 +977,7 @@ final class NetworkRepository {
             cfg.decodeBncTlsPolicy(elem["verifyServerCertificates"], elem["trustedServerFingerprints"]);
             cfg.decodeBncChannels(elem["disabledChannels"], elem["channelOrder"]);
             cfg.bncPlayback = BncPlaybackPolicy.fromJson(elem["bncPlayback"]);
+            cfg.bncModules = BncModuleSettings.fromJson(elem["bncModules"]);
             if (elem["bncPerformState"].type != Json.Type.undefined)
                 cfg.bncPerformState = elem["bncPerformState"].get!string.to!BncPerformState;
             static foreach (field; BNC_CONTROL_NETWORK_FIELDS) cfg.decodeBncControlField!field(elem[field]);
@@ -1035,6 +1050,7 @@ final class NetworkRepository {
         cfg.decodeBncTlsPolicy(optionalBncField("verifyServerCertificates"), optionalBncField("trustedServerFingerprints"));
         cfg.decodeBncChannels(optionalBncField("disabledChannels"), optionalBncField("channelOrder"));
         cfg.bncPlayback = BncPlaybackPolicy.fromJson(optionalBncField("bncPlayback"));
+        cfg.bncModules = BncModuleSettings.fromJson(optionalBncField("bncModules"));
         const performState = optionalBncField("bncPerformState");
         if (performState.type != Json.Type.undefined)
             cfg.bncPerformState = performState.get!string.to!BncPerformState;
@@ -1199,4 +1215,45 @@ unittest {
             assert(!rewritten.routing.valid);
         }
     }
+}
+
+@("NetworkConfig bncModules survives Mongo and Redis, absent on legacy rows")
+unittest {
+    NetworkConfig cfg;
+    cfg.id = parseUUID("cccccccc-cccc-cccc-cccc-cccccccccccc");
+    cfg.name = "Modules";
+    cfg.host = "irc.example.net";
+    cfg.nick = "me";
+    assert(cfg.bncModules.setEnabled("simple_away", true));
+    cfg.bncModules.simpleAway.reason = "afk";
+    cfg.bncModules.simpleAway.idleMinutes = 15;
+    assert(cfg.bncModules.setEnabled("alias", true));
+    const owner = parseUUID("dddddddd-dddd-dddd-dddd-dddddddddddd");
+
+    // Mongo: the `$set` document read back through docToConfig.
+    auto doc = NetworkRepository.persistedFields(cfg, owner);
+    auto fromDoc = NetworkRepository.docToConfig(doc);
+    assert(fromDoc.bncModules == cfg.bncModules);
+    assert(fromDoc.bncModules.enabled("simple_away"));
+    assert(fromDoc.bncModules.simpleAway.reason == "afk");
+
+    // Field-scoped CAS carries the field: the BSON form is stable.
+    assert(NetworkRepository.configField!"bncModules"(cfg)
+        == NetworkRepository.configField!"bncModules"(fromDoc));
+
+    // Redis cache: serialize/deserialize the per-user array.
+    auto cached = NetworkRepository.deserializeNetworkConfigs(
+        parseJsonString(NetworkRepository.serializeNetworkConfigs([fromDoc]).toString()));
+    assert(cached.length == 1 && cached[0].bncModules == cfg.bncModules);
+
+    // Legacy rows/cache entries without the key decode to nothing enabled.
+    auto legacyDoc = Bson.emptyObject;
+    legacyDoc["id"] = Bson(cfg.id.toString());
+    legacyDoc["host"] = Bson(cfg.host);
+    assert(NetworkRepository.docToConfig(legacyDoc).bncModules == BncModuleSettings.init);
+    auto legacyCache = cfg.toJson();
+    legacyCache.remove("bncModules");
+    auto arr = Json.emptyArray;
+    arr ~= legacyCache;
+    assert(NetworkRepository.deserializeNetworkConfigs(arr)[0].bncModules == BncModuleSettings.init);
 }

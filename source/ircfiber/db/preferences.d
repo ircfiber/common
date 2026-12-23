@@ -15,6 +15,7 @@ import ircfiber.db.prefs_cache : PrefsCache;
 import ircfiber.db.prefs_mongo : loadPrefsDoc, savePrefsDoc, deletePrefsDoc;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.models.network : BncPlaybackCutoff;
+import ircfiber.bnc_settings : BncModuleSettings, BncWatchRule;
 import ircfiber.db.notification_policy : NotificationPolicy, defaultPolicy, migrateFromV1, isTzName,
     projDesktop, projSound, projMuteAll, projHighlightWords, removeClient, CLIENT_WEB;
 
@@ -93,6 +94,13 @@ int clampBncPlaybackLines(int v) @safe pure nothrow @nogc {
     return v;
 }
 
+/// Join-throttle retry rounds per connection (engine MAX_JOIN_THROTTLE_ROUNDS).
+enum int BNC_JOIN_TRIES_MAX = 3;
+/// Pending-JOIN tracking cap (engine MAX_PENDING_JOINS).
+enum int BNC_MAX_JOINS_MAX = 64;
+/// Query-window enumeration cap (playback/history 1000-row ceiling).
+enum int BNC_MAX_QUERY_BUFFERS_MAX = 1000;
+
 /// Hard ceiling for simultaneously attached bouncer clients per account.
 enum int BNC_MAX_CLIENTS_CEILING = 32;
 /// Longest stored auto-away message.
@@ -102,6 +110,29 @@ enum size_t BNC_AWAY_MAX = 200;
 int clampBncMaxClients(int v) @safe pure nothrow @nogc {
     if (v < 0) return 0;
     if (v > BNC_MAX_CLIENTS_CEILING) return BNC_MAX_CLIENTS_CEILING;
+    return v;
+}
+
+/// Clamps a requested JOIN retry count into `[0, BNC_JOIN_TRIES_MAX]`.
+int clampBncJoinTries(int v) @safe pure nothrow @nogc {
+    if (v < 0) return 0;
+    if (v > BNC_JOIN_TRIES_MAX) return BNC_JOIN_TRIES_MAX;
+    return v;
+}
+
+/// Clamps a requested channel cap into `[0, BNC_MAX_JOINS_MAX]`
+/// (`0` = unlimited, effective ceiling stays `BNC_MAX_JOINS_MAX`).
+int clampBncMaxJoins(int v) @safe pure nothrow @nogc {
+    if (v < 0) return 0;
+    if (v > BNC_MAX_JOINS_MAX) return BNC_MAX_JOINS_MAX;
+    return v;
+}
+
+/// Clamps a requested query-window cap into `[0, BNC_MAX_QUERY_BUFFERS_MAX]`
+/// (`0` = unlimited, effective ceiling stays `BNC_MAX_QUERY_BUFFERS_MAX`).
+int clampBncMaxQueryBuffers(int v) @safe pure nothrow @nogc {
+    if (v < 0) return 0;
+    if (v > BNC_MAX_QUERY_BUFFERS_MAX) return BNC_MAX_QUERY_BUFFERS_MAX;
     return v;
 }
 
@@ -726,6 +757,10 @@ struct UserPreferences {
     bool bncControlPanelEnabled = true;
     bool bncUserPerformLoaded;
     string bncUserPerformCommands;
+    /// Typed per-scope hosted-module load flags plus bounded per-module
+    /// args/rules. The network instance overrides this account default per
+    /// module; absent in legacy blobs (nothing enabled).
+    BncModuleSettings bncModules;
     bool bncMultiClients = true;
     int bncChanBufferSize = -1;
     int bncQueryBufferSize = -1;
@@ -740,6 +775,18 @@ struct UserPreferences {
     string bncDefaultNick, bncDefaultAltNick, bncDefaultIdent, bncDefaultRealName;
     string bncDefaultChanModes, bncDefaultQuitMessage;
     string[string] bncCtcpReplies;
+    /// JOIN retry rounds for throttle/confirm recovery (`0` disables retries).
+    /// Narrowed by the engine to the per-socket round budget; default 3
+    /// preserves current behavior. Read by the engine without per-JOIN DB reads.
+    int bncJoinTries = BNC_JOIN_TRIES_MAX;
+    /// Per-JOIN-line batch cap for channel joins (`0` = unlimited, effective
+    /// ceiling `BNC_MAX_JOINS_MAX`). Every wanted channel is still attempted,
+    /// across more lines when the batch is small. Engine narrows further by
+    /// CHANLIMIT/TARGMAX.
+    int bncMaxJoins = 0;
+    /// Max query windows enumerated by playback discovery (`0` = unlimited,
+    /// effective ceiling `BNC_MAX_QUERY_BUFFERS_MAX`).
+    int bncMaxQueryBuffers = 0;
     /// Reject a bouncer client that attaches without TLS.
     bool bncRequireTls = false;
     /// When non-empty, a bouncer client's IP must match one of these
@@ -831,6 +878,7 @@ struct UserPreferences {
         j["bncControlPanelEnabled"] = Json(bncControlPanelEnabled);
         j["bncUserPerformLoaded"] = Json(bncUserPerformLoaded);
         j["bncUserPerformCommands"] = Json(bncUserPerformCommands);
+        j["bncModules"] = bncModules.toJson();
         static foreach (field; ["bncMultiClients", "bncAutoClearChanBuffer", "bncAutoClearQueryBuffer",
                 "bncPrependTimestamp", "bncAppendTimestamp", "bncChanBufferSize", "bncQueryBufferSize",
                 "bncTimezone", "bncTimestampFormat", "bncDefaultNick", "bncDefaultAltNick",
@@ -839,6 +887,9 @@ struct UserPreferences {
         j["bncChanBufferCleared"] = bncChanBufferCleared.toJson();
         j["bncQueryBufferCleared"] = bncQueryBufferCleared.toJson();
         j["bncCtcpReplies"] = bncCtcpReplies.length ? serializeToJson(bncCtcpReplies) : Json.emptyObject;
+        j["bncJoinTries"] = Json(bncJoinTries);
+        j["bncMaxJoins"] = Json(bncMaxJoins);
+        j["bncMaxQueryBuffers"] = Json(bncMaxQueryBuffers);
         j["bncRequireTls"] = Json(bncRequireTls);
         j["bncAllowedCidrs"] = bncAllowedCidrs is null ? Json.emptyArray : serializeToJson(bncAllowedCidrs);
         j["bncMaxClients"] = Json(bncMaxClients);
@@ -1098,6 +1149,13 @@ struct UserPreferences {
             if (v.type == Json.Type.string) p.bncUserPerformCommands = v.get!string;
             else needsRepair = true;
         }
+        if (auto v = "bncModules" in json) {
+            try p.bncModules = BncModuleSettings.fromJson(*v);
+            catch (Exception) {
+                logFieldInvalid(userId, "bncModules", v.type, "valid module settings");
+                needsRepair = true;
+            }
+        }
         static foreach (field; ["bncMultiClients", "bncAutoClearChanBuffer", "bncAutoClearQueryBuffer",
                 "bncPrependTimestamp", "bncAppendTimestamp"]) {
             if (auto v = field in json) {
@@ -1129,6 +1187,21 @@ struct UserPreferences {
                     p.bncCtcpReplies = deserializeJson!(string[string])(*v);
                 else needsRepair = true;
             } catch (Exception) needsRepair = true;
+        }
+        if (auto v = "bncJoinTries" in json) {
+            if (v.type == Json.Type.int_)
+                p.bncJoinTries = clampBncJoinTries(cast(int) v.get!long);
+            else needsRepair = true;
+        }
+        if (auto v = "bncMaxJoins" in json) {
+            if (v.type == Json.Type.int_)
+                p.bncMaxJoins = clampBncMaxJoins(cast(int) v.get!long);
+            else needsRepair = true;
+        }
+        if (auto v = "bncMaxQueryBuffers" in json) {
+            if (v.type == Json.Type.int_)
+                p.bncMaxQueryBuffers = clampBncMaxQueryBuffers(cast(int) v.get!long);
+            else needsRepair = true;
         }
         if (auto v = "bncRequireTls" in json) {
             if (v.type == Json.Type.bool_)
@@ -3642,4 +3715,28 @@ unittest {
     assert(keepStoredWelcomeTour(t, done) && t.get == done);
     t = WelcomeTour(1, 2, WELCOME_TOUR_SKIPPED);
     assert(keepStoredWelcomeTour(t, done) && t.get == done, "the first finish wins");
+}
+
+@("UserPreferences bncModules round-trips; malformed blobs heal to defaults")
+unittest {
+    UserPreferences p;
+    assert(!p.bncModules.enabled("watch"));
+    assert(p.bncModules.setEnabled("watch", true));
+    p.bncModules.watch.rules = [BncWatchRule("deploy*", "")];
+    p.bncModules.bumpRevision();
+    const back = UserPreferences.fromJson(p.toJson()).prefs;
+    assert(back.bncModules == p.bncModules);
+    assert(back.bncModules.enabled("watch"));
+    assert(back.bncModules.watch.rules.length == 1);
+
+    // Absent in legacy blobs: nothing enabled.
+    auto legacy = UserPreferences.fromJson(parseJsonString(`{"prefVersion":5,"pinnedChannels":[]}`));
+    assert(legacy.prefs.bncModules == BncModuleSettings.init);
+
+    // Malformed module settings heal to defaults and flag repair.
+    auto bad = p.toJson();
+    bad["bncModules"] = parseJsonString(`{"shell":{"loaded":true}}`);
+    const healed = UserPreferences.fromJson(bad);
+    assert(healed.prefs.bncModules == BncModuleSettings.init);
+    assert(healed.needsRepair);
 }

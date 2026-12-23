@@ -94,6 +94,31 @@ bool zncStatusEnginesConfigAware(RedisDatabase db) {
     } catch (Exception) { return false; }
 }
 
+/// Independent from the original ZNC gate: an old owner can still accept
+/// endpoint edits, but must not silently ignore a new module configuration.
+bool zncHostedEnginesAware(RedisDatabase db) {
+    try {
+        auto reply = db.eval!string(ZNC_HOSTED_GATE_SCRIPT,
+            [RedisKeys.serverList()], [RedisKeys.server("")]);
+        return !reply.empty && reply.front == "1";
+    } catch (Exception) { return false; }
+}
+
+/// Outbound client-certificate fleet gate, separate from every ZNC version.
+/// True only when every registered engine (including orphans/stale/hot-swap
+/// hashes) advertises `certIdentityVersion == 1`. The broker gates
+/// certificate issuance/activation on capable owners AND holders; DIAL-time
+/// enforcement is per-socket and needs no fleet gate. Never a fallback: an
+/// incapable or unknown fleet refuses new certificate writes, never an
+/// uncertified dial for an unconfigured account.
+bool certIdentityEnginesAware(RedisDatabase db) {
+    try {
+        auto reply = db.eval!string(CERT_IDENTITY_GATE_SCRIPT,
+            [RedisKeys.serverList()], [RedisKeys.server("")]);
+        return !reply.empty && reply.front == "1";
+    } catch (Exception) { return false; }
+}
+
 /// The policy must already be explicitly seeded by the controlled migration.
 /// Revision and rollback activation are committed together, with no TTL.
 RoutingPolicyDocument saveRoutingPolicy(RedisDatabase db, long expectedRevision,
@@ -193,6 +218,14 @@ LUA";
 
 private enum ZNC_ENGINE_GATE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA
 if enginesAware(KEYS[1], ARGV[1], 'zncStatusConfigVersion') then return '1' else return '0' end
+LUA";
+
+private enum ZNC_HOSTED_GATE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA
+if enginesAware(KEYS[1], ARGV[1], 'zncHostedConfigVersion') then return '1' else return '0' end
+LUA";
+
+private enum CERT_IDENTITY_GATE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA
+if enginesAware(KEYS[1], ARGV[1], 'certIdentityVersion') then return '1' else return '0' end
 LUA";
 
 private enum ENGINE_GATE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA

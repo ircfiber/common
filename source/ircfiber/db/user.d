@@ -30,7 +30,6 @@ final class UserRepository {
      * the two rules agree exactly. Idempotent: re-creating an identical
      * index is a server-side no-op.
      *
-     * `bncToken_1` backs the admin bouncer page (`listWithBncToken`);
      * `id_1` backs every by-id lookup and the device fleet's owner join.
      */
     private void ensureIndexes() @trusted {
@@ -381,21 +380,67 @@ final class UserRepository {
         collection.updateOne(selector, update);
     }
 
-    /// Every user that currently has a bouncer password. Admin-only (the
-    /// bouncer page); the token itself is never returned.
-    User[] listWithBncToken() {
-        User[] result;
-        auto filter = Bson(["bncToken": Bson(["$exists": Bson(true), "$ne": Bson("")])]);
-        foreach (doc; collection.find(filter)) {
-            if (doc.isNull) continue;
-            result ~= docFromBson(doc);
+    struct BncAccount {
+        UUID id;
+        string username;
+        bool hasToken, blocked;
+    }
+
+    /// Admin listing is independent of credential type. Never load credentials,
+    /// profiles or networks for the entire user base during a presence poll.
+    BncAccount[] bncAccounts(string search, int offset, int limit) {
+        auto filter = Bson.emptyObject;
+        if (search.length) filter = Bson(["username": Bson(["$regex": Bson(escapeRegexLiteral(search)), "$options": Bson("i")])]);
+        FindOptions opts;
+        opts.projection = Bson(["id": Bson(1), "username": Bson(1), "bncToken": Bson(1), "bncBlocked": Bson(1)]);
+        opts.skip = offset;
+        opts.limit = limit;
+        opts.sort = Bson(["_id": Bson(1)]);
+        BncAccount[] rows;
+        foreach (doc; collection.find(filter, opts)) {
+            auto fields = doc.get!(Bson[string]);
+            auto token = "bncToken" in fields;
+            auto blocked = "bncBlocked" in fields;
+            rows ~= BncAccount(UUID(doc["id"].get!string), doc["username"].get!string,
+                token !is null && token.get!string.length != 0, blocked !is null && blocked.get!bool);
         }
-        return result;
+        return rows;
+    }
+
+    /// Negative denies access. The credential and its generation must come
+    /// from one row so a concurrent admin revoke cannot authenticate stale proof.
+    long bncAccessEpoch(UUID id, string* token = null) {
+        FindOptions opts;
+        opts.limit = 1;
+        opts.projection = token is null ? Bson(["bncBlocked": Bson(1), "bncAccessEpoch": Bson(1)])
+            : Bson(["bncBlocked": Bson(1), "bncAccessEpoch": Bson(1), "bncToken": Bson(1)]);
+        foreach (doc; collection.find(Bson(["id": Bson(id.toString())]), opts)) {
+            auto fields = doc.get!(Bson[string]);
+            if (auto blocked = "bncBlocked" in fields) if (blocked.get!bool) return -1;
+            if (token !is null) if (auto value = "bncToken" in fields) *token = value.get!string;
+            if (auto epoch = "bncAccessEpoch" in fields) return epoch.get!long;
+            return 0;
+        }
+        return -1;
+    }
+
+    bool blockBncAccess(UUID id, bool blocked) {
+        auto update = Bson(["$set": Bson(["bncBlocked": Bson(blocked)])]);
+        if (blocked) update["$inc"] = Bson(["bncAccessEpoch": Bson(1L)]);
+        return collection.updateOne(Bson(["id": Bson(id.toString())]), update).matchedCount == 1;
+    }
+
+    bool revokeBncAccess(UUID id) {
+        return collection.updateOne(Bson(["id": Bson(id.toString())]), Bson([
+            "$unset": Bson(["bncToken": Bson(""), "bncTokenCreatedAtMs": Bson("")]),
+            "$inc": Bson(["bncAccessEpoch": Bson(1L)])])).matchedCount == 1;
     }
 
     /// Deletes a user by ID.
     void deleteById(UUID id) {
+        import ircfiber.db.bnc_certificates : deleteOwnerCertificates;
         collection.deleteOne(["id": id.toString()]);
+        deleteOwnerCertificates(id.toString());
     }
 
     /// Counts all users.

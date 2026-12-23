@@ -290,7 +290,7 @@ local old = raw and cjson.decode(raw) or {}
 local proposed = cjson.decode(ARGV[1])
 local same = raw ~= false
 for _, field in ipairs({'serverId','priority','maxConnections','fallbackOnly','bindAddress','port',
-    'routingPolicyVersion','zncStatusConfigVersion','supportedRoutes','ipv6Prefix','draining'}) do
+    'routingPolicyVersion','zncStatusConfigVersion','zncHostedConfigVersion','certIdentityVersion','supportedRoutes','ipv6Prefix','draining'}) do
   if cjson.encode(old[field]) ~= cjson.encode(proposed[field]) then same = false end
 end
 if not same then
