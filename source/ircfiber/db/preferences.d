@@ -195,6 +195,7 @@ immutable ClientPrefSpec[] CLIENT_PREFS = [
     ClientPrefSpec("liquidGlassControls", ClientPrefKind.bool_),
     ClientPrefSpec("messengerMessageSound", ClientPrefKind.bool_),
     ClientPrefSpec("messengerPresenceSound", ClientPrefKind.bool_),
+    ClientPrefSpec("showHolidayThemes", ClientPrefKind.bool_),
 ];
 
 /// One client install's own display, member-list and web client settings
@@ -3061,6 +3062,10 @@ unittest {
     // bool
     assert(err("compactMode", Json(true)) == "");
     assert(err("compactMode", Json(1)) == "compactMode must be boolean");
+    assert(err("showHolidayThemes", Json(false)) == "");
+    assert(err("showHolidayThemes", Json(true)) == "");
+    assert(err("showHolidayThemes", Json("false")) == "showHolidayThemes must be boolean");
+    assert(err("showHolidayThemes", Json(0)) == "showHolidayThemes must be boolean");
     // enum
     foreach (theme; ["dark", "light", "gruvbox", "monokai", "dracula", "mirc"])
         assert(err("theme", Json(theme)) == "");
@@ -3127,6 +3132,7 @@ unittest {
     auto dcp = Json.emptyObject;
     dcp["compactMode"] = Json(true);
     dcp["theme"] = Json("dracula");
+    dcp["showHolidayThemes"] = Json(false);
     d.clientPrefs = dcp;
     d.clientPrefsSet = true;
     p.devices[id] = d;
