@@ -4,7 +4,7 @@
 
 ![D LDC 1.41](https://img.shields.io/badge/D-LDC%201.41-8B0000)
 ![Dub](https://img.shields.io/badge/dub-library-8B0000)
-[![Hits](https://hits.dwyl.com/kevinpostal/ircfiber-common.svg)](https://hits.dwyl.com/kevinpostal/ircfiber-common)
+[![Hits](https://hits.dwyl.com/ircfiber/common.svg)](https://hits.dwyl.com/ircfiber/common)
 
 <p align="center"><a href="https://skillicons.dev"><img src="https://skillicons.dev/icons?i=d,py&perline=4" alt="Skills" /></a></p>
 
@@ -25,7 +25,7 @@ dependency "irc-fiber-common" version="~>0.3.1"  # git URL, Tag common-v0.3.x �
 ```
 Then `site`/`engine` depend via version, not copy.
 
-Part of [kevinpostal/irc-fiber](https://github.com/kevinpostal/irc-fiber) superproject — `git clone --recursive` gets it.
+Part of [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure) superproject — `git clone --recursive` gets it.
 
 ## Reply and reaction history
 
@@ -82,16 +82,16 @@ Malformed responses, concern errors and uncertain outcomes still retain the writ
 ## Build
 
 ```bash
-git clone https://github.com/kevinpostal/ircfiber-common.git
-cd ircfiber-common
+git clone https://github.com/ircfiber/common.git
+cd common
 dub --root=. build
 dub test
 ```
 
 ## Links
 
-* Site: [kevinpostal/ircfiber-site](https://github.com/kevinpostal/ircfiber-site)
-* Engine: [kevinpostal/ircfiber-engine](https://github.com/kevinpostal/ircfiber-engine)
+* Site: [ircfiber/site](https://github.com/ircfiber/site)
+* Engine: [ircfiber/engine](https://github.com/ircfiber/engine)
 
 ## License
 

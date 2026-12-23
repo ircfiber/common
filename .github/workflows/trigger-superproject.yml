@@ -14,7 +14,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Trigger irc-fiber superproject to bump submodule
+          # Trigger infrastructure superproject to bump submodule
           # Requires a PAT with repo scope stored as SUPERPROJECT_PAT
           if [ -z "${{ secrets.SUPERPROJECT_PAT }}" ]; then
             echo "No SUPERPROJECT_PAT — skipping dispatch (add as secret to enable auto-bump)"
@@ -23,6 +23,6 @@ jobs:
           curl -X POST \
             -H "Authorization: token ${{ secrets.SUPERPROJECT_PAT }}" \
             -H "Accept: application/vnd.github.v3+json" \
-            https://api.github.com/repos/kevinpostal/irc-fiber/dispatches \
+            https://api.github.com/repos/ircfiber/infrastructure/dispatches \
             -d '{"event_type":"bump-common","client_payload":{"version":"'"$(grep -E '^version' dub.sdl | sed -E 's/.*"(.*)".*/\1/')"'","ref":"'"$GITHUB_REF"'","sha":"'"$GITHUB_SHA"'"}}'
           echo "Dispatched bump-common for $(grep -E '^version' dub.sdl)"
