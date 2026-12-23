@@ -131,6 +131,14 @@ struct RedisKeys {
     /// (services/nickserv_sync.d:99-104). Set to anything to pause the sweep
     /// without a redeploy.
     static string egressReachabilitySweepEnabled() { return "irc:config:egressReachabilitySweep"; }
+
+    /// Set (30-day expiry) when an IRC network bans this user during a live
+    /// session. While it exists the engine keeps the user off the last-resort
+    /// exit on that host, so a personal ban is not evaded through it. Keyed by
+    /// user, not network: re-adding the network must not clear it.
+    static string egressSessionBan(string userId, string host) {
+        return "irc:egress:session-ban:" ~ userId ~ ":" ~ host;
+    }
     
     /// Legacy state key (non-namespaced)
     static string state_legacy(string networkId) { return "irc:state:" ~ networkId; }
