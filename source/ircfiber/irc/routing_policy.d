@@ -11,7 +11,9 @@ import ircfiber.netaddr : canonicalHost, isIpLiteral;
 /// JSON/Lua/browser revisions must remain exact integers.
 enum long MAX_ROUTING_POLICY_REVISION = 9_007_199_254_740_991L;
 
-enum RouteKind { ipv6, mullvad, nordvpn, direct }
+/// `digitalocean` is the last resort: every order lists it last, after another
+/// route (`orderFromJson`), and it never becomes the only route left.
+enum RouteKind { ipv6, mullvad, nordvpn, direct, digitalocean }
 
 class RoutingValidationException : Exception {
     string[] errors;
@@ -24,6 +26,7 @@ string routeToken(RouteKind route) pure @safe nothrow {
         case RouteKind.mullvad: return "mullvad";
         case RouteKind.nordvpn: return "nordvpn";
         case RouteKind.direct: return "direct";
+        case RouteKind.digitalocean: return "digitalocean";
     }
 }
 
@@ -33,8 +36,15 @@ RouteKind routeKindFromToken(string token) {
         case "mullvad": return RouteKind.mullvad;
         case "nordvpn": return RouteKind.nordvpn;
         case "direct": return RouteKind.direct;
+        case "digitalocean": return RouteKind.digitalocean;
         default: throw new RoutingValidationException("unknown route token: " ~ token);
     }
+}
+
+/// Dialed through a SOCKS5 exit: the socket's local address is a hop towards
+/// that exit, not the address the IRC server sees.
+bool isProxyRoute(string token) pure @safe nothrow @nogc {
+    return token == "mullvad" || token == "nordvpn" || token == "digitalocean";
 }
 
 /// A null order inherits; an explicit empty order intentionally forbids dialing.
@@ -96,6 +106,8 @@ struct EffectiveRoutingPolicy {
     string errorCode;
 }
 
+/// Built in, so without `digitalocean` (like `ipv6`): that needs an exit this
+/// deployment may not have. The stored policy adds it.
 RoutingPolicyDocument defaultRoutingPolicy() {
     RoutingPolicyDocument doc;
     doc.global.order = [RouteKind.mullvad, RouteKind.nordvpn, RouteKind.direct];
@@ -110,8 +122,8 @@ string normalizePreferredExit(string raw) pure @safe {
 bool validPreferredExit(string selector) pure @safe nothrow {
     if (selector.length == 0) return true;
     if (selector.length > 128 || selector == "direct" || selector == "nordvpn"
-        || selector == "mullvad" || selector == "ipv6" || selector == "auto"
-        || selector == "random") return false;
+        || selector == "mullvad" || selector == "ipv6" || selector == "digitalocean"
+        || selector == "auto" || selector == "random") return false;
     bool separator = true;
     foreach (char c; selector) {
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) separator = false;
@@ -125,7 +137,7 @@ RoutingPreferences routingPreferencesFromJson(Json j) {
     requireKeys(j, ["order", "preferredExit"], "routing");
     RoutingPreferences preferences;
     preferences.inherit = j["order"].type == Json.Type.null_;
-    if (!preferences.inherit) preferences.order = routesFromJson(j["order"], "routing.order");
+    if (!preferences.inherit) preferences.order = orderFromJson(j["order"], "routing.order");
     if (j["preferredExit"].type != Json.Type.string)
         throw new RoutingValidationException("routing.preferredExit must be a string");
     preferences.preferredExit = normalizePreferredExit(j["preferredExit"].get!string);
@@ -189,6 +201,9 @@ pure EffectiveRoutingPolicy resolveRoutingPolicy(const RoutingPolicyDocument doc
     foreach (route; chosen)
         if ((!firstParty || route == RouteKind.direct) && !effective.blockedRoutes.canFind(route))
             effective.order ~= route;
+    // Blocking every other route blocks the network; it must not move
+    // everyone onto the last resort.
+    if (effective.order.length == 1 && effective.order[0] == RouteKind.digitalocean) effective.order = null;
     return effective;
 }
 
@@ -207,8 +222,8 @@ private Json routesToJson(const RouteKind[] routes) {
 }
 
 private RouteKind[] routesFromJson(Json j, string where) {
-    if (j.type != Json.Type.array || j.length > 4)
-        throw new RoutingValidationException(where ~ " must be an array of at most four route tokens");
+    if (j.type != Json.Type.array || j.length > 5)
+        throw new RoutingValidationException(where ~ " must be an array of at most five route tokens");
     RouteKind[] routes;
     foreach (value; j) {
         if (value.type != Json.Type.string)
@@ -218,6 +233,14 @@ private RouteKind[] routesFromJson(Json j, string where) {
         routes ~= route;
     }
     return routes;
+}
+
+private RouteKind[] orderFromJson(Json j, string where) {
+    auto order = routesFromJson(j, where);
+    foreach (i, route; order)
+        if (route == RouteKind.digitalocean && (i == 0 || i + 1 != order.length))
+            throw new RoutingValidationException(where ~ " may list digitalocean only last, after another route");
+    return order;
 }
 
 private void requireKeys(Json j, const string[] keys, string where) {
@@ -232,7 +255,7 @@ private RoutingPolicyScope scopeFromJson(Json j, bool hostRule, string where) {
     requireKeys(j, hostRule ? ["host", "order", "blockedRoutes"] : ["order", "blockedRoutes"], where);
     RoutingPolicyScope parsed;
     parsed.inherit = hostRule && j["order"].type == Json.Type.null_;
-    if (!parsed.inherit) parsed.order = routesFromJson(j["order"], where ~ ".order");
+    if (!parsed.inherit) parsed.order = orderFromJson(j["order"], where ~ ".order");
     parsed.blockedRoutes = routesFromJson(j["blockedRoutes"], where ~ ".blockedRoutes");
     return parsed;
 }
@@ -281,6 +304,24 @@ unittest {
         catch (RoutingValidationException) rejected = true;
         assert(rejected, bad);
     }
+    // The last resort: always last, never alone, never where others are blocked.
+    auto fallback = routingPolicyFromJson(parseJsonString(`{"schema":1,"revision":3,"global":{"order":["mullvad","nordvpn","direct","digitalocean"],"blockedRoutes":[]},"hosts":[]}`));
+    assert(routingPolicyFromJson(fallback.toJson()).toJson() == fallback.toJson());
+    assert(resolveRoutingPolicy(fallback, "irc.dal.net", inherited).order
+        == [RouteKind.mullvad, RouteKind.nordvpn, RouteKind.direct, RouteKind.digitalocean]);
+    fallback.global.blockedRoutes = [RouteKind.mullvad, RouteKind.nordvpn];
+    assert(resolveRoutingPolicy(fallback, "irc.dal.net", inherited).order == [RouteKind.direct, RouteKind.digitalocean]);
+    fallback.global.blockedRoutes ~= RouteKind.direct;
+    assert(resolveRoutingPolicy(fallback, "irc.dal.net", inherited).order.length == 0);
+    assert(resolveRoutingPolicy(routingPolicyFromJson(parseJsonString(`{"schema":1,"revision":0,"global":{"order":["mullvad","direct","digitalocean"],"blockedRoutes":["digitalocean"]},"hosts":[]}`)),
+        "irc.dal.net", inherited).order == [RouteKind.mullvad, RouteKind.direct]);
+    foreach (bad; [`["digitalocean"]`, `["digitalocean","direct"]`, `["mullvad","digitalocean","direct"]`]) {
+        bool rejected;
+        try routingPreferencesFromJson(parseJsonString(`{"order":` ~ bad ~ `,"preferredExit":""}`));
+        catch (RoutingValidationException) rejected = true;
+        assert(rejected, bad);
+    }
+    assert(!validPreferredExit("digitalocean") && validPreferredExit("do-us-sfo"));
     foreach (host; ["", "irc..example", "irc.example..", "*.example", "irc.example:6697", " x.example", "x_irc.example"])
         assert(!validRoutingHost(host), host);
     auto duplicate = doc.toJson();
