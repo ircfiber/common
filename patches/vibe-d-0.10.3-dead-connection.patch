@@ -1,0 +1,49 @@
+--- a/mongodb/vibe/db/mongo/connection.d
++++ b/mongodb/vibe/db/mongo/connection.d
+@@ -327,6 +327,28 @@
+ 	}
+ 
+ 	@property bool connected() const { return m_conn && m_conn.connected; }
++
++	/**
++	 * Checks if the connection is alive by probing the socket for remote close.
++	 *
++	 * Unlike `connected`, which only checks local socket state, this detects
++	 * when the remote end has sent a FIN (server shutdown, timeout, etc.).
++	 * Backported from vibe-d 0.10.4: a pooled connection that the server
++	 * closed while idle otherwise fails its next request with "Reached end
++	 * of stream while reading data." instead of reconnecting.
++	 */
++	@property bool alive()
++	{
++		import core.time : Duration;
++
++		if (!m_conn || !m_conn.connected)
++			return false;
++
++		auto status = m_conn.waitForDataEx(Duration.zero);
++		// timeout (wouldBlock): alive, nothing pending. dataAvailable: alive,
++		// unread bytes stay buffered. noMoreData: the remote end closed it.
++		return status != typeof(status).noMoreData;
++	}
+ 
+ 	@property const(ServerDescription) description() const { return m_description; }
+ 
+@@ -845,7 +867,7 @@
+ 
+ 	private int send(ARGS...)(OpCode code, int response_to, scope ARGS args)
+ 	{
+-		if( !connected() ) {
++		if( !alive ) {
+ 			if (m_allowReconnect) connect();
+ 			else if (m_isAuthenticating) throw new MongoAuthException("Connection got closed while authenticating");
+ 			else throw new MongoDriverException("Connection got closed while connecting");
+@@ -864,7 +886,7 @@
+ 
+ 	private int sendMsg(int response_to, uint flagBits, Bson document)
+ 	{
+-		if( !connected() ) {
++		if( !alive ) {
+ 			if (m_allowReconnect) connect();
+ 			else if (m_isAuthenticating) throw new MongoAuthException("Connection got closed while authenticating");
+ 			else throw new MongoDriverException("Connection got closed while connecting");
