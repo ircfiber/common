@@ -14,6 +14,7 @@ version (DeviceRegistryTest):
 
 import std.algorithm : canFind, map, sort;
 import std.array : array;
+import std.datetime.systime : Clock;
 import std.process : environment;
 import std.stdio : writeln, writefln;
 import std.string : endsWith;
@@ -49,6 +50,7 @@ private User makeUser(UserRepository users, string username) {
     u.email = username ~ "@example.test";
     u.passwordHash = "x";
     u.roles = ["user"];
+    u.createdAt = Clock.currTime;
     users.create(u);
     return u;
 }

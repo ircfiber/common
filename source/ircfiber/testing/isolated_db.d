@@ -5,6 +5,7 @@ import std.exception : enforce;
 import std.process : environment;
 import std.regex : matchFirst, regex;
 import std.stdio : writeln;
+import std.uuid : randomUUID;
 
 import ircfiber.storage.redis : RedisStorage;
 import ircfiber.db.mongo : AppMongoConnection;
@@ -61,6 +62,19 @@ bool connectIsolatedTestMongo(string testName, string databaseName = "ircfiber_c
     AppMongoConnection.connect(uri, databaseName);
     AppMongoConnection.getDb()["uploads"].countDocuments(Bson.emptyObject);
     return true;
+}
+
+/// Registers a network in the connected test database and returns its ID. It has
+/// an owner, since the history of a network without one is hidden.
+string insertOwnedTestNetwork(string prefix) {
+    const id = prefix ~ randomUUID().toString();
+    AppMongoConnection.getDb()["networks"].insertOne(
+        Bson(["id": Bson(id), "userId": Bson(randomUUID().toString())]));
+    return id;
+}
+
+void removeTestNetwork(string id) {
+    AppMongoConnection.getDb()["networks"].deleteOne(Bson(["id": Bson(id)]));
 }
 
 @("Database module tests admit only explicit loopback fixture endpoints")

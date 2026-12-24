@@ -1669,11 +1669,12 @@ unittest {
 
 @("BufferManager.getUnreadTail handles stored id-prefixed rows and rows it must fully parse")
 unittest {
-    import std.uuid : randomUUID;
-    import ircfiber.testing.isolated_db : isolatedTestRedis;
+    import ircfiber.testing.isolated_db : connectIsolatedTestMongo, insertOwnedTestNetwork,
+        isolatedTestRedis, removeTestNetwork;
     auto redis = isolatedTestRedis("BufferManager.getUnreadTail.rows");
-    if (redis is null) return;
-    const netId = "netT-" ~ randomUUID().toString();
+    if (redis is null || !connectIsolatedTestMongo("BufferManager.getUnreadTail.rows")) return;
+    const netId = insertOwnedTestNetwork("netT-");
+    scope (exit) removeTestNetwork(netId);
     const key = "scrollback:srvT:" ~ netId ~ ":#rows";
     void cleanup() {
         try { redis.getDb().del(key); } catch (Exception) {}
@@ -1684,11 +1685,11 @@ unittest {
     auto db = redis.getDb();
     // Oldest first so slice 0 is the newest. The out-of-order and reordered
     // rows model backfilled history landing beneath live rows.
-    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000001","t":100,"c":"PRIVMSG","n":"a","x":"old"}`);
-    db.lpush(key, `{"n":"b","t":900,"c":"PRIVMSG","x":"reordered-new"}`);
-    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000002","t":200,"c":"PRIVMSG","n":"c","x":"older-than-seen"}`);
-    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000003","t":300,"c":"JOIN","n":"d","x":""}`);
-    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000004","t":500,"c":"NOTICE","n":"e","x":"new-notice"}`);
+    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000001","t":100,"c":"PRIVMSG","ch":"#rows","n":"a","x":"old"}`);
+    db.lpush(key, `{"n":"b","t":900,"c":"PRIVMSG","ch":"#rows","x":"reordered-new"}`);
+    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000002","t":200,"c":"PRIVMSG","ch":"#rows","n":"c","x":"older-than-seen"}`);
+    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000003","t":300,"c":"JOIN","ch":"#rows","n":"d","x":""}`);
+    db.lpush(key, `{"i":"00000000-0000-4000-8000-000000000004","t":500,"c":"NOTICE","ch":"#rows","n":"e","x":"new-notice"}`);
 
     auto bm = new BufferManager(redis);
     auto tail = bm.getUnreadTail("srvT", netId, "#rows", 250, 100);
@@ -1700,11 +1701,12 @@ unittest {
 
 @("BufferManager.getUnreadTail returns newest chat rows after lastSeen, oldest-first, capped")
 unittest {
-    import std.uuid : randomUUID;
-    import ircfiber.testing.isolated_db : isolatedTestRedis;
+    import ircfiber.testing.isolated_db : connectIsolatedTestMongo, insertOwnedTestNetwork,
+        isolatedTestRedis, removeTestNetwork;
     auto redis = isolatedTestRedis("BufferManager.getUnreadTail");
-    if (redis is null) return;
-    const netId = "netT-" ~ randomUUID().toString();
+    if (redis is null || !connectIsolatedTestMongo("BufferManager.getUnreadTail")) return;
+    const netId = insertOwnedTestNetwork("netT-");
+    scope (exit) removeTestNetwork(netId);
     const key = "scrollback:srvT:" ~ netId ~ ":#tail";
     const legacyKey = "scrollback:" ~ netId ~ ":#tail";
     void cleanup() {
@@ -1716,12 +1718,12 @@ unittest {
 
     auto db = redis.getDb();
     // LPUSH oldest first so slice 0 is the newest, as appendMessage does.
-    db.lpush(key, `{"t":100,"c":"PRIVMSG","n":"a","x":"old"}`);
-    db.lpush(key, `{"t":200,"c":"JOIN","n":"b","x":""}`);
-    db.lpush(key, `{"t":300,"c":"PRIVMSG","n":"b","x":"one"}`);
-    db.lpush(key, `{"t":400,"c":"NOTICE","n":"c","x":"two"}`);
-    db.lpush(key, `{"t":500,"c":"PRIVMSG","n":"d","x":"three"}`);
-    db.lpush(legacyKey, `{"t":600,"c":"PRIVMSG","n":"e","x":"legacy"}`);
+    db.lpush(key, `{"t":100,"c":"PRIVMSG","ch":"#tail","n":"a","x":"old"}`);
+    db.lpush(key, `{"t":200,"c":"JOIN","ch":"#tail","n":"b","x":""}`);
+    db.lpush(key, `{"t":300,"c":"PRIVMSG","ch":"#tail","n":"b","x":"one"}`);
+    db.lpush(key, `{"t":400,"c":"NOTICE","ch":"#tail","n":"c","x":"two"}`);
+    db.lpush(key, `{"t":500,"c":"PRIVMSG","ch":"#tail","n":"d","x":"three"}`);
+    db.lpush(legacyKey, `{"t":600,"c":"PRIVMSG","ch":"#tail","n":"e","x":"legacy"}`);
 
     auto bm = new BufferManager(redis);
 
@@ -1828,10 +1830,18 @@ void historyAtomicStorageRegressionChecks(RedisStorage redis) {
     }
 }
 
-/// Consumer-level regressions using only the caller's isolated Redis fixture.
+/// Consumer-level regressions using only the caller's isolated Redis fixture and
+/// the isolated Mongo database it has connected.
 void bufferRecoveryRegressionChecks(RedisStorage redis) {
     import std.uuid : randomUUID;
+    import ircfiber.testing.isolated_db : insertOwnedTestNetwork, removeTestNetwork;
     assert(redis !is null);
+    string[] networkIds;
+    scope (exit) foreach (id; networkIds) removeTestNetwork(id);
+    string ownedNetwork(string prefix) {
+        networkIds ~= insertOwnedTestNetwork(prefix);
+        return networkIds[$ - 1];
+    }
     auto db = redis.getDb();
     auto manager = new BufferManager(redis);
     string[] owned;
@@ -1851,7 +1861,7 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         foreach_reverse (key; owned) db.del(key);
     }
     foreach (namespaced; [false, true]) {
-        const network = "buffer-recovery-" ~ randomUUID().toString();
+        const network = ownedNetwork("buffer-recovery-");
         const server = "buffer-recovery";
         const key = own("scrollback:" ~ (namespaced ? server ~ ":" : "") ~ network ~ ":#recover");
         const metadata = companion(key);
@@ -1883,9 +1893,10 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         assert(!append(), "Readable accepted identity must suppress duplicates despite mismatched lineage");
         db.hset(locator(current), "key", key);
         db.del(key); db.set(key, "wrong-type");
-        assert(!append() && db.get(key) == "wrong-type",
-            "Readable accepted identity must suppress duplicates without mutating a wrong-type buffer");
+        assert(rejected() && db.get(key) == "wrong-type",
+            "A wrong-type buffer must be refused untouched, even for an already accepted row");
         db.del(key);
+        assert(!append(), "That refusal must leave the accepted identity in place");
         // A real pinned incarnation can lose its list without losing its
         // immutable empty proof when new traffic reuses the physical name.
         const pinnedLocator = locator(current);
@@ -1939,12 +1950,12 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         assert(append() && !append(), "Failed lineage validation must leave the same row retryable");
         token(key);
     }
-    const network = "buffer-order-" ~ randomUUID().toString();
+    const network = ownedNetwork("buffer-order-");
     foreach (namespaced; [false, true]) {
         const server = namespaced ? "buffer-order" : "";
         const key = own("scrollback:" ~ (server.length ? server ~ ":" : "") ~ network ~ ":#order");
         void row(long timestamp, string id) {
-            db.lpush(key, Json(["t": Json(timestamp), "c": Json("PRIVMSG"),
+            db.lpush(key, Json(["t": Json(timestamp), "c": Json("PRIVMSG"), "ch": Json("#order"),
                 "m": Json(id), "x": Json(id)]).toString());
         }
         row(400, "live-400"); row(500, "live-500-older");
@@ -1952,8 +1963,8 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         // An all-old chunk above live traffic must not stop unread scanning.
         foreach (i; 0 .. 120) row(100 + i, "history-" ~ i.to!string);
         row(450, "history-450");
-        db.lpush(key, `{"t":2000,"c":"353","x":"noise-after-live"}`);
-        db.lpush(key, `{"t":"invalid","c":"PRIVMSG","x":"invalid-timestamp"}`);
+        db.lpush(key, `{"t":2000,"c":"353","ch":"#order","x":"noise-after-live"}`);
+        db.lpush(key, `{"t":"invalid","c":"PRIVMSG","ch":"#order","x":"invalid-timestamp"}`);
         Json[] recent(long count, long before = 0, string beforeId = "") {
             return server.length
                 ? manager.getRecent(server, network, "#order", count, before, 0, beforeId, "")
@@ -1978,12 +1989,12 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         assert(!recent(0).length && !manager.getUnreadTail(server, network, "#order", 0, 0).length,
             "Zero-count reads must not return an arbitrary row");
     }
-    const renameNetwork = "buffer-rename-" ~ randomUUID().toString();
+    const renameNetwork = ownedNetwork("buffer-rename-");
     const source = own("scrollback:buffer-recovery:" ~ renameNetwork ~ ":alice");
     const destination = own("scrollback:buffer-recovery:" ~ renameNetwork ~ ":bob");
     companion(source);
     const destinationMetadata = companion(destination);
-    auto message = Json(["t": Json(100), "c": Json("PRIVMSG"), "x": Json("rename-retained")]);
+    auto message = Json(["t": Json(100), "c": Json("PRIVMSG"), "ch": Json("alice"), "x": Json("rename-retained")]);
     manager.appendMessage("buffer-recovery", renameNetwork, "alice", message);
     const original = token(source);
     const orphan = randomUUID().toString();
