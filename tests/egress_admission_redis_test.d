@@ -379,6 +379,75 @@ void storageFailuresFailClosed(RedisDatabase db) {
     check(threw, "unreachable store write throws");
 }
 
+void connectionBudgets(RedisStorage store) {
+    import ircfiber.irc.connection_admission;
+    import ircfiber.irc.connection_limits;
+    import vibe.data.json : Json;
+    const network = prefix ~ "example.net";
+    const host = "us.irc." ~ network;
+    auto db = store.getDb();
+    scope(exit) {
+        db.del(RedisKeys.connectionLeases(network));
+        db.hdel(RedisKeys.connectionHolds(), network);
+    }
+    check(ircNetworkOf(host) == network && ircNetworkOf("EU." ~ network ~ ".:6667") == network,
+        "country and port aliases share one budget");
+    check(!reserveProbe(store, "irc.undernet.org", "direct").token.length, "no Undernet probes");
+    auto probe = reserveProbe(store, host, "direct");
+    auto first = ConnectionLease(network, "direct", "first");
+    check(probe.token.length && claimConnection(store, first, 3) == "full",
+        "a probe consumes admission before the dial");
+    releaseConnection(store, probe);
+    enum N = 40;
+    RedisStorage[N] clients;
+    ConnectionLease[N] leases;
+    string[N] results;
+    Task[N] tasks;
+    foreach (i; 0 .. N) clients[i] = client();
+    scope(exit) foreach (c; clients) c.close();
+    foreach (i; 0 .. N) {
+        leases[i] = ConnectionLease(network, i % 2 ? "direct" : "ipv6:2001:db8::1", i.to!string);
+        tasks[i] = runTask((size_t n) nothrow {
+            try results[n] = claimConnection(clients[n], leases[n], defaultExitLimit);
+            catch (Exception e) { results[n] = e.msg; }
+        }, i);
+    }
+    foreach (t; tasks) t.join();
+    ConnectionLease[] winners;
+    foreach (i, verdict; results) {
+        if (verdict == "ok") winners ~= leases[i];
+        else check(verdict == "full", "unexpected capacity verdict: " ~ verdict);
+    }
+    check(winners.length == 3, "40 concurrent claims across two address families admit only three");
+    check(!reserveProbe(store, host, "direct").token.length, "busy exit gets no test login");
+    auto afterRestart = client();
+    scope(exit) afterRestart.close();
+    auto old = winners[0];
+    check(claimConnection(afterRestart, winners[0], 3, true) == "ok", "adopt existing socket");
+    releaseConnection(store, old);
+    check(stillAdmitted(afterRestart, winners[0]) && !stillAdmitted(store, old)
+        && claimConnection(store, first, 3) == "full", "old releases cannot free the adopted place");
+    releaseConnection(store, winners[2]);
+    check(claimConnection(store, first, 3) == "ok", "one departure admits one waiter");
+    const refusal = "ERROR :Closing Link: user (Connection limit exceeded from 192.0.2.5)";
+    recordRefusal(store, first, refusal, 3);
+    releaseConnection(store, first);
+    auto other = ConnectionLease(network, "other", "other");
+    check(claimConnection(afterRestart, other, 3) == "blocked",
+        "a restart, different server and different exit cannot step around a block");
+    auto rule = refreshConnectionLeases(afterRestart, winners[0 .. 2])[network];
+    check(rule["limit"].get!long == 2, "rejection of the third connection lowers the limit");
+    rule["blockedUntilMs"] = Json(0);
+    db.hset(RedisKeys.connectionHolds(), network, rule.toString());
+    check(claimConnection(store, first, 3) == "full", "learned limit outlives the hold");
+    releaseConnection(store, winners[1]);
+    check(!reserveProbe(store, host, "direct").token.length, "even one user excludes probes");
+    check(claimConnection(store, first, 3) == "ok", "a genuine vacancy is usable again");
+    check(recordRefusal(store, first, "G-lined: Automatically banned for excessive connections", 3)
+        == 86_400_000, "a real block uses the full day");
+    check(!stillAdmitted(store, winners[0]), "a queued registration re-checks the block");
+}
+
 void main() {
     url = environment.get("EGRESS_ADMISSION_REDIS_URL", "");
     if (url.length == 0) throw new Exception("set EGRESS_ADMISSION_REDIS_URL to a disposable Redis (redis://host:port)");
@@ -399,5 +468,6 @@ void main() {
     malformedAndEndpointMismatch(db);
     storageFailuresFailClosed(db);
     writesRefusedReadsWork(db);
-    writeln("egress admission Redis test: PASS (10 cases)");
+    connectionBudgets(r);
+    writeln("egress admission Redis test: PASS (11 cases, including 40 concurrent connections)");
 }

@@ -71,6 +71,17 @@ private bool containsRefusalKeyword(string text, string keyword) @safe pure noth
     return false;
 }
 
+/// Only socket-count refusals provide evidence of an address limit. A rate
+/// limit, channel limit or username-specific rejection says nothing about it.
+bool isConnectionLimit(string text) {
+    if (containsRefusalKeyword(text, "from your username")) return false;
+    foreach (kw; ["connection limit exceeded", "excessive connections",
+            "too many connections", "no more connections from this host",
+            "too many clones", "maximum connections from"])
+        if (containsRefusalKeyword(text, kw)) return true;
+    return false;
+}
+
 /// Returns `true` if `text` contains any throttle-related keywords.
 bool isThrottleError(string text) {
     foreach (kw; THROTTLE_KEYWORDS) if (containsRefusalKeyword(text, kw)) return true;
@@ -88,6 +99,10 @@ unittest {
     assert(isBanError("Closing Link: Zodiac[193.19.206.22] (\x038,4   E N T E R   T H E   V O I D   \x0f)"));
     assert(isBanError("\x02You\x03" ~ "04,01 are\x04FF0000,000000 banned\x0f"));
     assert(isBanError("K-lined: proxy address"));
+    assert(isConnectionLimit("Closing Link: test (Connection limit exceeded from 192.0.2.1)"));
+    assert(isConnectionLimit("G-lined (AUTO [5] Automatically banned for excessive connections)"));
+    assert(!isConnectionLimit("Too many connections from your username"));
+    assert(!isConnectionLimit("Connection rate limit exceeded"));
     assert(isThrottleError("\x03" ~ "04 R E C O N N E C T I N G  T O O  F A S T\x0f"));
     assert(!isBanError("Closing Link: nick (Registration timeout)"));
     assert(!isBanError("Closing Link: nick (E N T E R T H E V O I)"));

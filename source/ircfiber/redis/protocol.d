@@ -63,6 +63,14 @@ struct RedisKeys {
     /// dead engine's slots vanish instead of lingering as phantom exits.
     static string egressSlots(string serverId) { return "irc:egress:slots:" ~ serverId; }
 
+    /// Active and in-flight sockets, including health probes. Network-wide,
+    /// not server-scoped: two engines can share a SOCKS address.
+    static string connectionLeases(string network) { return "irc:egress:leases:" ~ network; }
+    static string connectionHolds() { return "irc:egress:holds"; }
+    static string egressLimits(string serverId) { return "irc:egress:limits:" ~ serverId; }
+    static string identBindings(string serverId) { return "irc:ident:" ~ serverId; }
+    static string identAccounts() { return "irc:ident:accounts"; }
+
     /// Per-server Mullvad location catalog: JSON array of
     /// `{id,country,countryCode,city,cityCode,relays}`, one entry per
     /// pickable exit city as the slot's own tailscaled reports it.
@@ -133,9 +141,8 @@ struct RedisKeys {
     static string egressReachabilitySweepEnabled() { return "irc:config:egressReachabilitySweep"; }
 
     /// Set (30-day expiry) when an IRC network bans this user during a live
-    /// session. While it exists the engine keeps the user off the last-resort
-    /// exit on that host, so a personal ban is not evaded through it. Keyed by
-    /// user, not network: re-adding the network must not clear it.
+    /// session. The owner and network domain survive a server change and
+    /// deleting and re-adding the connection. No routing fallback is allowed.
     static string egressSessionBan(string userId, string host) {
         return "irc:egress:session-ban:" ~ userId ~ ":" ~ host;
     }
