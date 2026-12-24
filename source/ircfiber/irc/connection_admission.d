@@ -1,0 +1,167 @@
+/// One atomic ledger shared by IRC engines and the gateway's health checks.
+/// Each network's hash contains only its current sockets and outstanding dials.
+module ircfiber.irc.connection_admission;
+
+import ircfiber.irc.connection_limits;
+import ircfiber.irc.ban_classify : isBanError, isConnectionLimit;
+import ircfiber.redis.protocol : RedisKeys;
+import ircfiber.storage.redis : RedisStorage;
+import std.conv : to;
+import std.exception : enforce;
+import std.uuid : randomUUID;
+import vibe.data.json : Json, parseJsonString;
+
+struct ConnectionLease {
+    string network, exit, id, token, owner;
+}
+
+private enum clockLua = `
+local t = redis.call('TIME')
+local now = t[1]*1000 + math.floor(t[2]/1000)
+local expiry = now + 180000
+`;
+
+// Claim only after looking at *all* leases, including pending registrations.
+// A new engine adopts a proven holder socket even when a limit was lowered.
+// Its fresh token fences late release and renewal by the previous engine.
+private enum changeLua = clockLua ~ `
+local op,network,route,id,token,owner = unpack(ARGV)
+local cap = tonumber(ARGV[7])
+local function put()
+  redis.call('HSET',KEYS[1],id,cjson.encode({route=route,token=token,owner=owner,expires=expiry}))
+  redis.call('PEXPIRE',KEYS[1],180000)
+  return 'ok'
+end
+if op == 'adopt' then return put() end
+local previous = redis.call('HGET',KEYS[1],id)
+local ours = previous and cjson.decode(previous).token == token
+if op == 'release' then
+  if ours then redis.call('HDEL',KEYS[1],id) end
+  return 'ok'
+end
+local raw = redis.call('HGET',KEYS[2],network)
+local rule = raw and cjson.decode(raw) or {blockedUntilMs=0,learnedUntilMs=0,limit=0}
+local learned = rule.learnedUntilMs > now
+if learned then cap = math.min(cap,rule.limit) end
+if op == 'check' then
+  if not ours or cjson.decode(previous).expires <= now then return 'lost' end
+  if rule.blockedUntilMs > now then return 'blocked' end
+  return 'ok'
+end
+local used, duplicate, probing = 0,false,false
+local members = redis.call('HGETALL',KEYS[1])
+for i=1,#members,2 do
+  local a = cjson.decode(members[i+1])
+  if a.expires <= now then redis.call('HDEL',KEYS[1],members[i])
+  else
+    if a.route == route then used = used+1 end
+    if members[i] == id or (owner ~= '' and a.owner == owner) then duplicate = true end
+    if members[i] == 'probe' then probing = true end
+  end
+end
+if op == 'refuse' then
+  local hold = tonumber(ARGV[8])
+  if now+hold >= rule.blockedUntilMs then
+    rule.blockedUntilMs = now+hold
+    rule.exit = route
+  end
+  if ARGV[9] == '1' and ours then
+    rule.limit = math.min(cap,math.max(1,used-1))
+    rule.learnedUntilMs = now+7*86400000
+  end
+  redis.call('HSET',KEYS[2],network,cjson.encode(rule))
+  return 'ok'
+end
+if rule.blockedUntilMs > now then return 'blocked' end
+if duplicate then return 'duplicate' end
+if probing or used >= cap or (id == 'probe' and (used > 0 or learned)) then return 'full' end
+return put()
+`;
+
+private string change(RedisStorage redis, const ref ConnectionLease lease, string op,
+        int limit = defaultExitLimit, long holdMs = 0, bool learn = false) {
+    auto result = redis.getDb().eval!string(changeLua,
+        [RedisKeys.connectionLeases(lease.network), RedisKeys.connectionHolds()],
+        [op, lease.network, lease.exit, lease.id, lease.token, lease.owner, limit.to!string,
+         holdMs.to!string, learn ? "1" : "0"]);
+    enforce(!result.empty, "Missing connection admission result");
+    return result.front.idup;
+}
+
+string claimConnection(RedisStorage redis, ref ConnectionLease lease, int limit, bool adopt = false) {
+    enforce(lease.network.length && lease.exit.length && lease.id.length && limit > 0,
+        "Incomplete connection admission request");
+    if (singleBouncerLogin(lease.network)) enforce(lease.owner.length, "Missing bouncer owner");
+    else lease.owner = "";
+    lease.exit = budgetExit(lease.exit);
+    lease.token = randomUUID().toString();
+    const result = change(redis, lease, adopt ? "adopt" : "claim", limit);
+    if (result != "ok") lease.token = null;
+    return result;
+}
+
+bool stillAdmitted(RedisStorage redis, const ref ConnectionLease lease) {
+    return change(redis, lease, "check") == "ok";
+}
+
+void releaseConnection(RedisStorage redis, const ref ConnectionLease lease) {
+    if (lease.token.length) change(redis, lease, "release");
+}
+
+/// Confirmed blocks pause new dials on *every* server and exit of this IRC
+/// network. A capacity rejection is not permission to retry on another IP.
+long recordRefusal(RedisStorage redis, const ref ConnectionLease lease, string text, int limit) {
+    const learn = isConnectionLimit(text);
+    const duration = isBanError(text) || !learn ? 86_400_000L : 1_800_000L;
+    change(redis, lease, "refuse", limit, duration, learn);
+    return duration;
+}
+
+/// An empty token means skip, not a failed probe. No probe may take a user's
+/// last place; an admitted probe holds the network exclusively against dials.
+ConnectionLease reserveProbe(RedisStorage redis, string host, string exit) {
+    const network = ircNetworkOf(host);
+    if (!network.length || protectedNetwork(network) || !exit.length) return ConnectionLease.init;
+    auto lease = ConnectionLease(network, exit, "probe");
+    claimConnection(redis, lease, defaultExitLimit);
+    return lease;
+}
+
+// One bounded pass per heartbeat, not one Redis round trip per socket. Never
+// overwrite a different token on renewal. Return the unexpired rules as part
+// of the same operation, including blocked networks with no remaining users.
+private enum heartbeatLua = clockLua ~ `
+for i=2,#KEYS do
+  local p=(i-2)*4+1
+  local id,token,route,owner=unpack(ARGV,p,p+3)
+  local v=redis.call('HGET',KEYS[i],id)
+  if not v or cjson.decode(v).token == token then
+    redis.call('HSET',KEYS[i],id,cjson.encode({route=route,token=token,owner=owner,expires=expiry}))
+    redis.call('PEXPIRE',KEYS[i],180000)
+  end
+end
+local rules = redis.call('HGETALL',KEYS[1])
+local active = {}
+for i=1,#rules,2 do
+  local r=cjson.decode(rules[i+1])
+  if r.blockedUntilMs <= now and r.learnedUntilMs <= now then
+    redis.call('HDEL',KEYS[1],rules[i])
+  else active[rules[i]]=r end
+end
+return cjson.encode(active)
+`;
+
+Json refreshConnectionLeases(RedisStorage redis, const(ConnectionLease)[] leases) {
+    string[] keys = [RedisKeys.connectionHolds()];
+    string[] args;
+    foreach (ref lease; leases) {
+        keys ~= RedisKeys.connectionLeases(lease.network);
+        args ~= lease.id;
+        args ~= lease.token;
+        args ~= lease.exit;
+        args ~= lease.owner;
+    }
+    auto result = redis.getDb().eval!string(heartbeatLua, keys, args);
+    enforce(!result.empty, "Missing connection limits heartbeat");
+    return parseJsonString(result.front.idup);
+}
