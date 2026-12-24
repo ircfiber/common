@@ -5,6 +5,7 @@ import vibe.data.bson;
 import vibe.data.json : Json, parseJsonString;
 import vibe.core.log;
 import ircfiber.db.mongo : AppMongoConnection;
+import ircfiber.db.bnc_certificates : deleteOwnerCertificates;
 
 /// Durable mirror of the Redis prefs blob. Redis stays the hot path and the
 /// prefVersion allocator; this collection is what survives a Redis flush,
@@ -147,6 +148,17 @@ void deletePrefsDoc(string userId) @trusted {
     try {
         auto coll = AppMongoConnection.getDb()[PREFS_COLLECTION];
         coll.deleteOne(Bson(["_id": Bson(userId)]));
+        AppMongoConnection.getDb()["bnc_private_notes"].deleteOne(Bson(["_id": Bson(userId)]));
+        // Per-device BNC views are keyed by immutable owner id (see
+        // site/backend/.../bnc/device_views.d for the shared contract);
+        // account deletion drops every remaining row. App installs live in
+        // the prefs blob, never here, so this never migrates or merges them.
+        AppMongoConnection.getDb()["bnc_device_views"].deleteMany(Bson(["owner": Bson(userId)]));
+        // Sealed outbound client-certificate rows plus the parent-owned BNC
+        // login (certauth) bindings keyed by the same `owner` user-UUID
+        // string field. Both generations die with the account.
+        try deleteOwnerCertificates(userId);
+        catch (Exception e) logWarn("prefs_mongo certificate cleanup unavailable: %s", e.msg);
     } catch (Exception e) {
         logWarn("prefs_mongo: delete failed for %s: %s", userId, e.msg);
     }

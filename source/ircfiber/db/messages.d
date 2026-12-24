@@ -1866,7 +1866,76 @@ final class MessageRepository {
             Bson(["$or": Bson([bncBufferType(false), bncBufferType(true)])])];
         appendBncPolicy(clauses, policy);
         filter["$and"] = Bson(clauses);
-        auto stored = readBncRows(filter, count, true, false, &historyView);
+        return newestBncPayloads(filter, count, &historyView);
+    }
+
+    /// Explicit `*playback PLAY/LIST` window over one target, network-scoped.
+    /// Applies the caller-merged account/device `policy`, the request time
+    /// bounds and the admitted `view` inside Mongo before any limit, so the
+    /// newest-N page and the LIST min/max never scan unbounded history into
+    /// memory. `fromMs`/`toMs` of 0 leave that side unbounded. Never mutates.
+    Json[] getBncPlaybackWindow(string networkId, string target,
+            BncArchiveFilter policy, long fromMs, long toMs,
+            HistoryReadScope* view = null) @trusted {
+        auto historyView = resolveHistoryView(networkId, view);
+        if (!networkId.length || !isBncTarget(target) || policy.limit == 0) return [];
+        if (fromMs < 0 || toMs < 0) return [];
+        if (fromMs > 0 && toMs > 0 && fromMs > toMs) return [];
+        int count = policy.limit < 0 ? 1000 : policy.limit;
+        if (count > 1000) count = 1000;
+        if (count <= 0) return [];
+        auto filter = bncArchiveScope("", networkId, false);
+        Bson[] clauses = [bncTargetPredicate(bncStorageNames(target)),
+            Bson(["$or": Bson([bncBufferType(false), bncBufferType(true)])])];
+        appendBncPolicy(clauses, policy);
+        if (fromMs > 0) clauses ~= Bson(["t": Bson(["$gte": Bson(fromMs)])]);
+        if (toMs > 0) clauses ~= Bson(["t": Bson(["$lte": Bson(toMs)])]);
+        filter["$and"] = Bson(clauses);
+        return newestBncPayloads(filter, count, &historyView);
+    }
+
+    /// Oldest/newest visible `t` for one target under the same predicate as
+    /// getBncPlaybackWindow. Two bounded single-row reads; false when empty.
+    bool bncPlaybackBounds(string networkId, string target,
+            BncArchiveFilter policy, long fromMs, long toMs,
+            out long firstMs, out long lastMs, HistoryReadScope* view = null) @trusted {
+        firstMs = 0;
+        lastMs = 0;
+        auto historyView = resolveHistoryView(networkId, view);
+        if (!networkId.length || !isBncTarget(target) || policy.limit == 0) return false;
+        if (fromMs < 0 || toMs < 0) return false;
+        if (fromMs > 0 && toMs > 0 && fromMs > toMs) return false;
+        auto filter = bncArchiveScope("", networkId, false);
+        Bson[] clauses = [bncTargetPredicate(bncStorageNames(target)),
+            Bson(["$or": Bson([bncBufferType(false), bncBufferType(true)])])];
+        appendBncPolicy(clauses, policy);
+        if (fromMs > 0) clauses ~= Bson(["t": Bson(["$gte": Bson(fromMs)])]);
+        if (toMs > 0) clauses ~= Bson(["t": Bson(["$lte": Bson(toMs)])]);
+        filter["$and"] = Bson(clauses);
+        auto oldest = readBncRows(filter, 1, false, false, &historyView);
+        if (!oldest.length) return false;
+        auto newest = readBncRows(filter, 1, true, false, &historyView);
+        if (!newest.length) return false;
+        firstMs = oldest[0].payload["t"].type == Json.Type.int_
+            ? oldest[0].payload["t"].get!long : 0;
+        lastMs = newest[0].payload["t"].type == Json.Type.int_
+            ? newest[0].payload["t"].get!long : 0;
+        return firstMs > 0 && lastMs > 0;
+    }
+
+    /// One bounded network-wide read. Do not truncate individual conversations
+    /// or enumerate private buffer names to build an away inbox.
+    Json[] getBncInbox(string networkId, bool includeChannels, HistoryReadScope* view) @trusted {
+        auto historyView = resolveHistoryView(networkId, view);
+        if (!networkId.length) return [];
+        auto filter = bncArchiveScope("", networkId, false);
+        if (includeChannels) filter["$or"] = Bson([bncBufferType(true), bncBufferType(false)]);
+        else filter["$and"] = Bson([bncBufferType(true)]);
+        return newestBncPayloads(filter, 1000, &historyView);
+    }
+
+    private Json[] newestBncPayloads(Bson filter, int count, HistoryReadScope* view) @trusted {
+        auto stored = readBncRows(filter, count, true, false, view);
         Json[] rows;
         rows.length = stored.length;
         foreach (i, ref row; stored) rows[stored.length - i - 1] = row.payload;

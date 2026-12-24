@@ -83,6 +83,15 @@ struct ConnectionServer {
     int routingPolicyVersion;
     /// ZNC endpoint/ring readers and scoped writers; absent means unsupported.
     int zncStatusConfigVersion;
+    /// Account JOIN policy and hosted per-network module settings.
+    int zncHostedConfigVersion;
+    /// Outbound client-certificate identity version. 1 when this engine's
+    /// holder can present per-network client certificates (holder
+    /// certIdentityVersion); 0 withdraws the capability (old/incapable
+    /// holder). Gated separately from the ZNC config versions: broker
+    /// certificate writes require a capable owner AND holder, never a
+    /// blind version bump.
+    int certIdentityVersion;
     /// Explicit transport capabilities, not inferred from health or node names.
     string[] supportedRoutes;
     /// Verified native pool only; empty unless IPv6 capability is usable.
@@ -105,6 +114,8 @@ struct ConnectionServer {
         j["draining"] = Json(draining);
         j["routingPolicyVersion"] = Json(routingPolicyVersion);
         j["zncStatusConfigVersion"] = Json(zncStatusConfigVersion);
+        j["zncHostedConfigVersion"] = Json(zncHostedConfigVersion);
+        j["certIdentityVersion"] = Json(certIdentityVersion);
         j["supportedRoutes"] = serializeToJson(supportedRoutes);
         j["ipv6Prefix"] = Json(ipv6Prefix);
         j["archiveVersion"] = Json(archiveVersion);
@@ -146,6 +157,10 @@ struct ConnectionServer {
             s.routingPolicyVersion = j["routingPolicyVersion"].get!int;
         if (j["zncStatusConfigVersion"].type == Json.Type.int_)
             s.zncStatusConfigVersion = j["zncStatusConfigVersion"].get!int;
+        if (j["zncHostedConfigVersion"].type == Json.Type.int_)
+            s.zncHostedConfigVersion = j["zncHostedConfigVersion"].get!int;
+        if (j["certIdentityVersion"].type == Json.Type.int_)
+            s.certIdentityVersion = j["certIdentityVersion"].get!int;
         if (j["archiveVersion"].type == Json.Type.int_)
             s.archiveVersion = j["archiveVersion"].get!int;
         if (j["ipv6Prefix"].type == Json.Type.string) {
@@ -285,6 +300,21 @@ unittest {
     assert(restored.maxConnections == 100);
     assert(restored.fallbackOnly == false);
     assert(restored.draining == true);
+}
+
+unittest {
+    // certIdentityVersion defaults to 0 (incapable) and is omitted-tolerant.
+    auto s = ConnectionServer.init;
+    assert(s.certIdentityVersion == 0, "default certIdentityVersion must withdraw the capability");
+    import vibe.data.json : parseJsonString;
+    auto legacy = parseJsonString(`{"serverId":"old","isHealthy":true}`);
+    assert(ConnectionServer.fromJson(legacy).certIdentityVersion == 0,
+        "missing certIdentityVersion must read as incapable");
+    s.serverId = "cert-engine";
+    s.certIdentityVersion = 1;
+    auto capable = ConnectionServer.fromJson(s.toJson());
+    assert(capable.certIdentityVersion == 1 && capable.serverId == "cert-engine",
+        "capable certIdentityVersion must survive a round-trip");
 }
 
 /**

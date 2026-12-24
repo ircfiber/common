@@ -98,6 +98,9 @@ struct DialTag {
     string name;
     /// Mullvad slot label the engine dialed through; "" for direct.
     string egressLabel;
+    /// Owner-authorized outbound client-certificate generation (`""` when
+    /// none). Generation only: the sealed envelope never crosses this type.
+    string certificateGeneration = "";
 
     Json toJson() const {
         auto j = Json.emptyObject;
@@ -105,6 +108,7 @@ struct DialTag {
         j["userId"] = userId;
         j["name"] = name;
         j["egressLabel"] = egressLabel;
+        if (certificateGeneration.length) j["certificateGeneration"] = certificateGeneration;
         return j;
     }
 
@@ -115,8 +119,36 @@ struct DialTag {
         t.userId = jsonStr(j, "userId");
         t.name = jsonStr(j, "name");
         t.egressLabel = jsonStr(j, "egressLabel");
+        t.certificateGeneration = jsonStr(j, "certificateGeneration");
         return t;
     }
+}
+
+/// Opaque sealed client-identity envelope shape: base64 alphabet only,
+/// bounded so a corrupt value cannot bloat the holder.
+private bool validHolderEnvelope(string envelope) @safe pure nothrow @nogc {
+    if (envelope.length == 0 || envelope.length > 32_768) return false;
+    foreach (c; envelope)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9') || c == '+' || c == '/'
+                || c == '=' || c == '-' || c == '_')) return false;
+    return true;
+}
+
+/// Owner/network binding scope: bounded, no line framing smuggled in.
+private bool validCertIdentityField(string value) @safe pure nothrow @nogc {
+    if (value.length == 0 || value.length > 256) return false;
+    foreach (c; value)
+        if (c < ' ' || c == 0x7f) return false;
+    return true;
+}
+
+/// Exactly 64 lowercase hex chars; the issuance token file holds nothing else.
+private bool validCertIpcToken(string token) @safe pure nothrow @nogc {
+    if (token.length != 64) return false;
+    foreach (c; token)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
 }
 
 /// SOCKS5 sidecar the holder must CONNECT through (one DIAL = one egress).
@@ -145,6 +177,10 @@ struct DialRequest {
     string holderInstance;
     /// Actual requested source bind, never evidence of the socket's source.
     string bindIp6;
+    /// Sealed client-identity envelope for `tag.certificateGeneration`.
+    /// Always paired with the generation; rejected on plaintext or
+    /// unverified TLS. Never logged; the holder never retains it.
+    string certificateEnvelope;
     int connectTimeoutMs = 10_000;
     int tlsTimeoutMs = 10_000;
     int starttlsTimeoutMs = 15_000;
@@ -162,6 +198,23 @@ struct DialRequest {
         }
         if (trustedServerFingerprints.length && !verifyServerCertificates)
             throw new HolderErrorException("bad_request", "certificate pins require verification");
+        const hasGeneration = tag.certificateGeneration.length != 0;
+        const hasEnvelope = certificateEnvelope.length != 0;
+        if (hasGeneration != hasEnvelope)
+            throw new HolderErrorException("bad_request", "certificate generation and envelope must pair");
+        if (hasEnvelope) {
+            if (tls == "none" || !verifyServerCertificates)
+                throw new HolderErrorException("bad_request", "client identity requires verified TLS");
+            if (!holderUuid(tag.certificateGeneration))
+                throw new HolderErrorException("bad_request", "malformed certificate generation");
+            if (!validHolderEnvelope(certificateEnvelope))
+                throw new HolderErrorException("bad_request", "malformed certificate envelope");
+        }
+        if (verifyServerCertificates) {
+            import std.string : indexOf;
+            if (!host.length || host.indexOf('\0') >= 0 || host.indexOf('\r') >= 0 || host.indexOf('\n') >= 0)
+                throw new HolderErrorException("bad_request", "invalid certificate verification host");
+        }
         if (tls == "none" && (verifyServerCertificates || trustedServerFingerprints.length))
             throw new HolderErrorException("bad_request", "certificate verification requires TLS");
         import ircfiber.models.network : isCanonicalServerFingerprint;
@@ -219,6 +272,7 @@ struct DialRequest {
             j["nordCapacityGeneration"] = nordCapacityGeneration;
             j["holderInstance"] = holderInstance;
         }
+        if (certificateEnvelope.length) j["certificateEnvelope"] = certificateEnvelope;
         j["bindIp6"] = bindIp6.length ? Json(bindIp6) : Json(null);
         j["addressFamily"] = addressFamily;
         j["connectTimeoutMs"] = connectTimeoutMs;
@@ -377,7 +431,8 @@ struct HolderEntry {
         e.droppedLines = droppedLines;
         e.gapStartedAtMs = gapStartedAtMs;
         e.deliveryAmbiguous = deliveryAmbiguous;
-        e.tag = DialTag(tag.networkId.idup, tag.userId.idup, tag.name.idup, tag.egressLabel.idup);
+        e.tag = DialTag(tag.networkId.idup, tag.userId.idup, tag.name.idup, tag.egressLabel.idup,
+            tag.certificateGeneration.idup);
         e.attached = attached;
         e.port = port;
         e.tlsOk = tlsOk;
@@ -402,6 +457,9 @@ struct HolderStatus {
     string[] capabilities;
     string serverId;
     string holder;
+    /// 1 when this holder can issue and present client certificates;
+    /// 0 for old or incapable holders (fail-closed writers).
+    int certIdentityVersion;
     long pid;
     long uptimeMs;
     long open;
@@ -430,6 +488,9 @@ struct HolderStatus {
                 if (value.type == Json.Type.string) s.capabilities ~= value.get!string;
         s.serverId = jsonStr(j, "serverId");
         s.holder = jsonStr(j, "holder");
+        if (j["certIdentityVersion"].type == Json.Type.int_
+                && j["certIdentityVersion"].get!long == 1)
+            s.certIdentityVersion = 1;
         s.pid = jsonLong(j, "pid");
         s.uptimeMs = jsonLong(j, "uptimeMs");
         s.open = jsonLong(j, "open");
@@ -577,6 +638,7 @@ private struct HolderWireTag {
     @optional string userId;
     @optional string name;
     @optional string egressLabel;
+    @optional string certificateGeneration;
 }
 
 private struct HolderWireTls {
@@ -618,7 +680,7 @@ private struct HolderWireEntry {
             static if (field != "tag" && field != "tls" && field != "entry")
                 __traits(getMember, e, field) = __traits(getMember, this, field);
         }
-        e.tag = DialTag(tag.networkId, tag.userId, tag.name, tag.egressLabel);
+        e.tag = DialTag(tag.networkId, tag.userId, tag.name, tag.egressLabel, tag.certificateGeneration);
         e.tlsOk = tls.ok;
         e.tls.version_ = tls.version_;
         e.tls.cipher = tls.cipher;
@@ -784,6 +846,9 @@ final class HolderClient {
         bool inventoryCapable;
         bool tlsLeafSha256Capable;
         bool nordCapacityCapable;
+        /// 1 while the current holder instance advertises certificate
+        /// identity v1; 0 for old, incapable or not-yet-observed holders.
+        int certIdentityVersion;
         // Identity/state only. Never retain a META tree between observations.
         DialTag[string] knownTags;
     }
@@ -873,14 +938,25 @@ final class HolderClient {
     @property bool controlAlive() const { return controlUp; }
     @property string instance() const { return currentInstance; }
 
+    /// True only when the current holder instance advertised certificate
+    /// identity v1. Safe to call anytime; never throws. Writers treat
+    /// false as fail-closed (no new writes on old/incapable holders).
+    bool certificateCapable() const nothrow @safe {
+        return certIdentityVersion == 1;
+    }
+
     private void observeIdentity(Json payload, bool hello = false) {
         const observed = jsonStr(payload, "instance");
         if (observed != currentInstance) {
             knownTags = null;
             tlsLeafSha256Capable = false;
             nordCapacityCapable = false;
+            certIdentityVersion = 0;
         }
         currentInstance = observed;
+        auto versioned = payload["certIdentityVersion"];
+        certIdentityVersion = observed.length && versioned.type == Json.Type.int_
+            && versioned.get!long == 1 ? 1 : 0;
         if (hello) {
             tlsLeafSha256Capable = false;
             nordCapacityCapable = false;
@@ -1195,6 +1271,75 @@ final class HolderClient {
         return entry;
     }
 
+    /// Issues (empty `envelope`) or rewraps (sealed `envelope`) an outbound
+    /// client certificate without dialing. Unix-socket issuance only,
+    /// authenticated with `IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE`; every
+    /// failure (unconfigured file, wrong token, incapable holder, bad
+    /// binding) throws fail-closed and writes nothing. Returns the
+    /// holder's `OK` JSON: `generation` (echoed), `fingerprint` (lowercase
+    /// 64-hex leaf SHA-256), `expiresMs` and `envelope` (opaque sealed
+    /// base64). No private key material is ever returned, logged or
+    /// retained; the envelope is the only secret on this path.
+    Json issueCertificate(string owner, string network, string generation, string envelope = "") {
+        if (!validCertIdentityField(owner) || !validCertIdentityField(network) || !holderUuid(generation))
+            throw new HolderErrorException("bad_request", "certificate owner, network and generation required");
+        const rewrap = envelope.length != 0;
+        if (rewrap && !validHolderEnvelope(envelope))
+            throw new HolderErrorException("bad_request", "malformed certificate envelope");
+        if (addr.family != AddressFamily.UNIX)
+            throw new HolderErrorException("unavailable", "certificate issuance requires a unix holder socket");
+        if (!certificateCapable())
+            throw new HolderErrorException("unavailable", "holder cannot issue client certificates");
+        const token = readCertIpcToken();
+        auto payload = Json.emptyObject;
+        payload["token"] = token;
+        payload["owner"] = owner;
+        payload["network"] = network;
+        payload["generation"] = generation;
+        if (rewrap) payload["envelope"] = envelope;
+        auto c = open(OPEN_TIMEOUT);
+        scope (exit) closeQuietly(c);
+        c.readTimeout = CONTROL_TIMEOUT;
+        const deadline = MonoTime.currTime + CONTROL_TIMEOUT;
+        Json result;
+        try {
+            writeLine(c, (rewrap ? "CERT_REWRAP " : "CERT_ISSUE ") ~ payload.toString());
+            result = readIpcResponse!Json(c, deadline, HOLDER_MAX_RESPONSE);
+        } catch (HolderErrorException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new HolderUnavailableException("certificate issuance I/O failed: " ~ e.msg);
+        }
+        if (result.type != Json.Type.object
+                || result["generation"].type != Json.Type.string
+                || result["generation"].get!string != generation
+                || result["fingerprint"].type != Json.Type.string
+                || result["expiresMs"].type != Json.Type.int_
+                || result["envelope"].type != Json.Type.string)
+            throw new HolderUnavailableException("holder sent malformed issuance response");
+        import ircfiber.models.network : isCanonicalServerFingerprint;
+        if (!isCanonicalServerFingerprint(result["fingerprint"].get!string)
+                || result["expiresMs"].get!long <= 0
+                || !validHolderEnvelope(result["envelope"].get!string))
+            throw new HolderUnavailableException("holder sent malformed issuance response");
+        return result;
+    }
+
+    /// Issuance token from `IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE`. Missing,
+    /// unreadable or malformed means issuance is not configured here.
+    private string readCertIpcToken() {
+        import std.file : exists, readText;
+        import std.string : strip;
+        string token;
+        try {
+            const path = environment.get("IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE", "");
+            if (path.length && exists(path)) token = readText(path).strip;
+        } catch (Exception) {}
+        if (!validCertIpcToken(token))
+            throw new HolderErrorException("unavailable", "certificate issuance is not configured");
+        return token;
+    }
+
     /// Construct META only after control admission. The callback MUST NOT
     /// yield; undefined cancels a stale publication without sending anything.
     /// It is scoped to this call, never retained by the holder client.
@@ -1276,6 +1421,8 @@ final class HolderClient {
         if (req.verifyServerCertificates
                 && (!controlUp || !tlsLeafSha256Capable || !currentInstance.length))
             throw new DialFailedException("tls", "holder lacks certificate verification capability");
+        if (req.certificateEnvelope.length && !certificateCapable())
+            throw new DialFailedException("tls", "holder cannot present client certificates");
         if (req.hasProxy && req.proxy.provider == "nordvpn"
                 && (!controlUp || !nordCapacityCapable || req.holderInstance != currentInstance))
             throw new HolderErrorException("nord_capacity_unavailable", "holder lacks matching Nord capacity capability");
@@ -1290,13 +1437,24 @@ final class HolderClient {
             throw new HolderErrorException("incarnation_changed", "holder changed before DIAL; request was not sent");
         if (req.verifyServerCertificates && (!controlUp || !tlsLeafSha256Capable))
             throw new DialFailedException("tls", "holder verification capability changed before DIAL");
+        if (req.certificateEnvelope.length && !certificateCapable())
+            throw new DialFailedException("tls", "holder identity capability changed before DIAL");
         if (req.hasProxy && req.proxy.provider == "nordvpn"
                 && (!controlUp || !nordCapacityCapable || req.holderInstance != currentInstance))
             throw new HolderErrorException("nord_capacity_unavailable", "holder Nord capacity capability changed before DIAL");
         // beforeSend acquires the permit and fills its generation. Do not
         // serialize the request until that callback has committed admission.
         auto requestPayload = req.toJson(token);
-        const requestLine = "DIAL " ~ requestPayload.toString();
+        // Older holders must reject the verb rather than ignore the new
+        // identity fields after a replacement between HELLO and DIAL.
+        const certified = req.certificateEnvelope.length != 0;
+        if (certified) {
+            if (addr.family != AddressFamily.UNIX)
+                throw new DialFailedException("tls", "client identity requires a local holder");
+            requestPayload["certToken"] = readCertIpcToken();
+            requestPayload["certInstance"] = dialIncarnation;
+        }
+        const requestLine = (certified ? "CERT_DIAL " : "DIAL ") ~ requestPayload.toString();
         try {
             if (onSend !is null) onSend();
             writeLine(c, requestLine);

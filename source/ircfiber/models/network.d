@@ -9,6 +9,7 @@ import vibe.data.json;
 import std.conv;
 import ircfiber.services.config : ServicesConfig;
 import ircfiber.irc.routing_policy : RoutingPreferences;
+import ircfiber.bnc_settings : BncModuleSettings;
 /// TLS mode options
 enum TLSMode {
     /// TLS disabled
@@ -126,10 +127,8 @@ string saslMechanismName(SASLMechanism m) @safe pure nothrow {
     }
 }
 
-/// Mechanisms the bouncer offers downstream (908/CAP `sasl=`). EXTERNAL
-/// is absent deliberately: the holder terminates TLS without verifying
-/// client certificates, and offering EXTERNAL without a verified
-/// fingerprint would let any client claim any identity.
+/// Unconditional downstream mechanisms. EXTERNAL is added per socket
+/// only with current proof of a TLS client certificate from the holder.
 immutable string[] BNC_SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256"];
 
 /// Normalize an IRC channel/buffer name to canonical form.
@@ -491,6 +490,11 @@ struct NetworkConfig {
     /// Commands to execute on connect (one per line, WAIT N supported for delays)
     string commands;
     BncPerformState bncPerformState;
+    /// Typed per-scope hosted-module load flags plus bounded per-module
+    /// args/rules. The network instance overrides the account default per
+    /// module; absent on legacy records (nothing enabled). Internal
+    /// configs and caches only — never in browser responses.
+    BncModuleSettings bncModules;
 
     bool bncPerformLoaded() const @safe pure nothrow @nogc {
         return bncPerformState == BncPerformState.loaded
@@ -704,6 +708,7 @@ struct NetworkConfig {
             json["channelOrder"] = serializeToJson(channelOrder);
             json["bncPlayback"] = bncPlayback.toJson();
             json["bncPerformState"] = Json(bncPerformState.to!string);
+            json["bncModules"] = bncModules.toJson();
             static foreach (field; BNC_CONTROL_NETWORK_FIELDS) {
                 static if (field == "bncChannelKeys" || field == "bncChannelDefaultModes")
                     json[field] = encodeBncStringMap(__traits(getMember, this, field));
@@ -821,6 +826,22 @@ unittest {
     assert(sanitizeIdent("averylongidentvalue").length == 10);
     assert(sanitizeIdent("  ") == "");
     assert(sanitizeIdent("a_b.c-d") == "a_b.c-d");
+}
+
+@("NetworkConfig bncModules stays internal and absent on legacy rows")
+unittest {
+    import ircfiber.bnc_settings : BncAliasRule, BncModuleSettings;
+    NetworkConfig cfg;
+    cfg.id = randomUUID();
+    assert(!cfg.bncModules.enabled("alias"));
+    const bare = cfg.toJson()["bncModules"];
+    assert(bare["revision"].get!long == 0 && bare.length == 1);
+    assert(cfg.toPublicJson()["bncModules"].type == Json.Type.undefined);
+    assert(BncModuleSettings.fromJson(Json.undefined) == BncModuleSettings.init);
+    assert(cfg.bncModules.setEnabled("alias", true));
+    cfg.bncModules.aliasModule.rules = [BncAliasRule("ll", "/me laughs")];
+    const back = BncModuleSettings.fromJson(cfg.toJson()["bncModules"]);
+    assert(back.enabled("alias") && back.aliasModule.rules.length == 1);
 }
 
 @("Network toJson merges config and state")

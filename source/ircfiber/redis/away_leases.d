@@ -106,6 +106,27 @@ if string.sub(m,1,2)=='i:' then idleOnly=true end
 end
 if idleOnly then return 'idle' else return 'empty' end`;
 
+/// Counted engine sample for minimum-client policies (simple_away
+/// MinClients). Same verdict contract as `AWAY_LEASE_SAMPLE_LUA`, plus the
+/// live lease count as a second word: exactly `'unknown 0'`,
+/// `'active <n>'`, `'idle <n>'` or `'empty 0'`, where `<n>` counts live
+/// `w:`/`b:`/`i:` members (the `seen` sentinel excluded). One round trip:
+/// a minimum-client threshold never costs a second read.
+enum string AWAY_LEASE_SAMPLE_VERBOSE_LUA = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
+if not redis.call('ZSCORE',KEYS[1],'seen') then return 'unknown 0' end
+local members=redis.call('ZRANGE',KEYS[1],0,-1)
+local live=0
+local idleOnly=false
+local verdict='empty'
+for _,m in ipairs(members) do
+local p=string.sub(m,1,2)
+if p=='w:' or p=='b:' then verdict='active' live=live+1
+elseif p=='i:' then idleOnly=true live=live+1 end
+end
+if verdict=='active' then return verdict..' '..live end
+if idleOnly then return 'idle '..live end
+return 'empty 0'`;
+
 /// Pure classification of a lease member list (sentinel included), mirroring
 /// `AWAY_LEASE_SAMPLE_LUA` without Redis. For unit tests and documentation;
 /// the engine and gateway always sample through the script. Like the script,
@@ -145,4 +166,55 @@ unittest {
     assert(awayLeaseState(["seen", "w:a", "i:b", "b:c"]) == "active");
     // A bare "seen" prefix lookalike with no colon is not a member of any class.
     assert(awayLeaseState(["seen", "w"]) == "empty");
+}
+
+/// Verdict plus live-member count, mirroring
+/// `AWAY_LEASE_SAMPLE_VERBOSE_LUA` without Redis. For unit tests and the
+/// counted sampler; the engine always samples through the script.
+struct AwayLeaseCount {
+    string verdict;
+    long live;
+}
+
+AwayLeaseCount classifyAwayLeaseCount(string[] members) @safe pure nothrow {
+    bool seen;
+    foreach (m; members)
+        if (m == AWAY_SEEN_SENTINEL) {
+            seen = true;
+            break;
+        }
+    if (!seen)
+        return AwayLeaseCount("unknown", 0);
+    long live;
+    bool active, idleOnly;
+    foreach (m; members) {
+        if (m.length < 2)
+            continue;
+        const p = m[0 .. 2];
+        if (p == AWAY_ACTIVE_PREFIX || p == AWAY_BNC_PREFIX) {
+            active = true;
+            ++live;
+        } else if (p == AWAY_IDLE_PREFIX) {
+            idleOnly = true;
+            ++live;
+        }
+    }
+    if (active)
+        return AwayLeaseCount("active", live);
+    if (idleOnly)
+        return AwayLeaseCount("idle", live);
+    return AwayLeaseCount("empty", 0);
+}
+
+@("classifyAwayLeaseCount mirrors the verbose script: verdict plus live count")
+unittest {
+    assert(classifyAwayLeaseCount(null) == AwayLeaseCount("unknown", 0));
+    assert(classifyAwayLeaseCount(["w:abc"]) == AwayLeaseCount("unknown", 0));
+    assert(classifyAwayLeaseCount(["seen"]) == AwayLeaseCount("empty", 0));
+    assert(classifyAwayLeaseCount(["seen", "w"]) == AwayLeaseCount("empty", 0));
+    assert(classifyAwayLeaseCount(["seen", "i:a"]) == AwayLeaseCount("idle", 1));
+    assert(classifyAwayLeaseCount(["seen", "i:a", "i:b"]) == AwayLeaseCount("idle", 2));
+    assert(classifyAwayLeaseCount(["seen", "i:a", "w:b"]) == AwayLeaseCount("active", 2));
+    assert(classifyAwayLeaseCount(["seen", "b:sid"]) == AwayLeaseCount("active", 1));
+    assert(classifyAwayLeaseCount(["seen", "w:a", "i:b", "b:c"]) == AwayLeaseCount("active", 3));
 }
