@@ -927,6 +927,9 @@ final class NetworkRepository {
         try AppMongoConnection.getDb()["bnc_device_views"]
             .deleteMany(Bson(["network": Bson(id.toString())]));
         catch (Exception e) logWarn("networks device views cleanup unavailable: %s", e.msg);
+        import ircfiber.db.bnc_setups : forgetBncSetupTargets;
+        try forgetBncSetupTargets(ownerId, id.toString(), "");
+        catch (Exception) logWarn("networks private module setup cleanup unavailable");
         deleteNetworkCertificates(id.toString());
     }
 

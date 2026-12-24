@@ -1752,6 +1752,35 @@ struct BncModuleSettings {
         return false;
     }
 
+    /// Isolate exactly one typed member for the private setup store. Never
+    /// serialize the other modules (or let a saved profile replace them).
+    Json profile(string name) const {
+        static foreach (entry; BNC_MODULE_MEMBERS) {
+            if (name == entry[0]) return __traits(getMember, this, entry[1]).toJson();
+        }
+        throw new Exception("Unknown module profile");
+    }
+
+    /// Stable field order for the private base revision, independent of
+    /// JSON object iteration and of changes to unrelated modules.
+    string profileIdentity(string name) const {
+        import std.conv : to;
+        static foreach (entry; BNC_MODULE_MEMBERS) {
+            if (name == entry[0]) return __traits(getMember, this, entry[1]).to!string;
+        }
+        throw new Exception("Unknown module profile");
+    }
+
+    void useProfile(string name, Json profile) {
+        static foreach (entry; BNC_MODULE_MEMBERS) {
+            if (name == entry[0]) {
+                __traits(getMember, this, entry[1]) = typeof(__traits(getMember, this, entry[1])).fromJson(profile);
+                return;
+            }
+        }
+        throw new Exception("Unknown module profile");
+    }
+
     /// Enabled names in `BNC_MODULE_NAMES` order.
     string[] loadedModuleNames() const @safe pure {
         string[] names;
