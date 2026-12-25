@@ -7,10 +7,12 @@ module ircfiber.redis.away_leases;
 ///
 /// Members: `w:<connectionId>` (web socket, active), `i:<connectionId>`
 /// (web socket, idle), `b:<sessionId>` (attached bouncer client, app
-/// clients included). A zero-score `seen` sentinel marks initialised
-/// tracking: only the sentinel left means an observed final departure,
-/// while no key at all means tracking never started and must NOT read as
-/// "everyone disconnected".
+/// clients included). `w:u:<connectionId>` and `b:u:<sessionId>` are
+/// connections nobody has used yet: a sleeping laptop wakes itself for a
+/// minute and its page reconnects, but nobody is back. A zero-score `seen`
+/// sentinel marks initialised tracking: only the sentinel left means an
+/// observed final departure, while no key at all means tracking never
+/// started and must NOT read as "everyone disconnected".
 ///
 /// Writers (gateway web sockets via `ClientPresenceStore`, the bouncer via
 /// `writePresence`) each renew only their own member; the engine samples
@@ -22,6 +24,9 @@ enum string AWAY_ACTIVE_PREFIX = "w:";
 enum string AWAY_IDLE_PREFIX = "i:";
 /// ditto
 enum string AWAY_BNC_PREFIX = "b:";
+/// Follows `w:` or `b:` until somebody uses the connection. It keeps the
+/// prefix, so an engine that does not know it yet still sees a client.
+enum string AWAY_UNUSED_TAG = "u:";
 /// Zero-score sentinel member marking initialised tracking.
 enum string AWAY_SEEN_SENTINEL = "seen";
 
@@ -35,97 +40,68 @@ private enum string LUA_NOW_MS = `local t=redis.call('TIME')
 local nowMs=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
 `;
 
-/// Renews one lease member with a server-time expiry.
-/// KEYS[1] = lease key. ARGV[1] = member, ARGV[2] = lease ms, ARGV[3] = set TTL seconds.
-/// Prunes expired members, upserts the member, ensures the sentinel, refreshes the TTL.
-/// Returns 1.
-enum string AWAY_LEASE_TOUCH_LUA = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
-redis.call('ZADD',KEYS[1],nowMs+tonumber(ARGV[2]),ARGV[1])
-redis.call('ZADD',KEYS[1],0,'seen')
-redis.call('EXPIRE',KEYS[1],ARGV[3])
-return 1`;
-
-/// Builds the lease-refresh stanza (prune, preserve-idle renew, sentinel,
-/// set TTL) against caller-chosen key/argument expressions, so the gateway
-/// can fold it into its wider presence-write script atomically instead of
-/// issuing a second round trip. Never flips idle back to active — only an
-/// explicit `idle_away` frame swaps the form. Declares the Lua locals `t`,
-/// `nowMs` and `expiry`: composers must not redeclare them (use the
-/// standalone `*_LUA` scripts instead of mixing stanzas).
-string awayLeaseRefreshStanza(string key, string conn, string leaseMs, string setTtl) @safe pure {
-    return "local t=redis.call('TIME')\n"
-        ~ "local nowMs=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\n"
+/// Builds the lease-refresh stanza (prune, renew the form this connection
+/// holds, sentinel, set TTL) against caller-chosen key/argument expressions,
+/// so the gateway can fold it into its wider presence-write script atomically
+/// instead of issuing a second round trip. A connection without a live lease
+/// starts as `fresh`; a refresh alone never makes it active again. Declares
+/// the Lua locals `t`, `nowMs` and `held` (the form kept, nil when the lease
+/// started over): composers must not redeclare them (use the standalone
+/// `*_LUA` scripts instead of mixing stanzas).
+string awayLeaseRefreshStanza(string key, string conn, string leaseMs, string setTtl, string fresh) @safe pure {
+    return LUA_NOW_MS
         ~ "redis.call('ZREMRANGEBYSCORE'," ~ key ~ ",1,nowMs)\n"
-        ~ "local expiry=nowMs+tonumber(" ~ leaseMs ~ ")\n"
-        ~ "if redis.call('ZSCORE'," ~ key ~ ",'i:'.." ~ conn ~ ") then\n"
-        ~ "redis.call('ZADD'," ~ key ~ ",expiry,'i:'.." ~ conn ~ ")\n"
-        ~ "else\n"
-        ~ "redis.call('ZADD'," ~ key ~ ",expiry,'w:'.." ~ conn ~ ")\n"
+        ~ "local held\n"
+        ~ "for _,form in ipairs({'w:','i:','w:u:'}) do\n"
+        ~ "if redis.call('ZSCORE'," ~ key ~ ",form.." ~ conn ~ ") then held=form end\n"
         ~ "end\n"
+        ~ "redis.call('ZADD'," ~ key ~ ",nowMs+tonumber(" ~ leaseMs ~ "),(held or " ~ fresh ~ ").." ~ conn ~ ")\n"
         ~ "redis.call('ZADD'," ~ key ~ ",0,'seen')\n"
         ~ "redis.call('EXPIRE'," ~ key ~ "," ~ setTtl ~ ")\n";
 }
 
-/// Web refresh preserving idle: renews the socket's existing `i:` member
-/// when present, else the `w:` member.
-/// KEYS[1] = lease key. ARGV[1] = connectionId, ARGV[2] = lease ms, ARGV[3] = set TTL seconds.
-/// Returns 'i' when the idle membership was kept, else 'w'.
-enum string AWAY_LEASE_WEB_REFRESH_LUA = awayLeaseRefreshStanza("KEYS[1]", "ARGV[1]", "ARGV[2]", "ARGV[3]")
-    ~ "if redis.call('ZSCORE',KEYS[1],'i:'..ARGV[1]) then return 'i' else return 'w' end";
-
-/// Idle swap for one web socket, retaining its current expiry so an idle
+/// Marks one web socket idle or in use, retaining its current expiry so a
 /// tab cannot extend (or shorten) its own lease by toggling state.
-/// KEYS[1] = lease key. ARGV[1] = connectionId, ARGV[2] = '1' (idle) or '0' (active).
+/// KEYS[1] = lease key. ARGV[1] = connectionId, ARGV[2] = '1' (idle) or
+/// '0' (somebody is using it).
 /// A socket with no live membership is unknown and never fabricated: returns 0.
 /// Returns 1 on a swap (including a no-op swap to the form already held).
 enum string AWAY_LEASE_SWAP_LUA = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
-local cur=redis.call('ZSCORE',KEYS[1],'w:'..ARGV[1])
-if not cur then cur=redis.call('ZSCORE',KEYS[1],'i:'..ARGV[1]) end
+local cur
+for _,form in ipairs({'w:','i:','w:u:'}) do cur=cur or redis.call('ZSCORE',KEYS[1],form..ARGV[1]) end
 if not cur then return 0 end
-redis.call('ZREM',KEYS[1],'w:'..ARGV[1],'i:'..ARGV[1])
-if ARGV[2]=='1' then redis.call('ZADD',KEYS[1],cur,'i:'..ARGV[1])
-else redis.call('ZADD',KEYS[1],cur,'w:'..ARGV[1]) end
+redis.call('ZREM',KEYS[1],'w:'..ARGV[1],'i:'..ARGV[1],'w:u:'..ARGV[1])
+redis.call('ZADD',KEYS[1],cur,(ARGV[2]=='1' and 'i:' or 'w:')..ARGV[1])
 return 1`;
 
-/// Removes both web forms of one connection id from the lease set.
-/// KEYS[1] = lease key. ARGV[1] = connectionId. Returns the removed count.
-enum string AWAY_LEASE_REMOVE_LUA = `redis.call('ZREM',KEYS[1],'w:'..ARGV[1],'i:'..ARGV[1])
-return 1`;
+/// Prunes expired members, then leaves the `verdict` and the number of
+/// `live` members (the `seen` sentinel excluded) in Lua locals.
+private enum string LUA_CLASSIFY = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
+local verdict,live='unknown',0
+if redis.call('ZSCORE',KEYS[1],'seen') then
+local has={}
+for _,m in ipairs(redis.call('ZRANGE',KEYS[1],0,-1)) do
+local kind=string.sub(m,1,2)
+if kind=='w:' or kind=='b:' then kind=string.sub(m,3,4)=='u:' and 'unused' or 'active'
+elseif kind=='i:' then kind='idle' else kind=nil end
+if kind then has[kind]=true live=live+1 end
+end
+verdict=has.active and 'active' or has.unused and 'unused' or has.idle and 'idle' or 'empty'
+end
+`;
 
 /// Engine sample: prunes expired members, then classifies.
 /// KEYS[1] = lease key.
 /// Returns exactly 'unknown' (no `seen` sentinel — tracking never started),
-/// 'active' (any live `w:`/`b:`), 'idle' (only live `i:`) or 'empty'.
-enum string AWAY_LEASE_SAMPLE_LUA = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
-if not redis.call('ZSCORE',KEYS[1],'seen') then return 'unknown' end
-local members=redis.call('ZRANGE',KEYS[1],0,-1)
-local idleOnly=false
-for _,m in ipairs(members) do
-if string.sub(m,1,2)=='w:' or string.sub(m,1,2)=='b:' then return 'active' end
-if string.sub(m,1,2)=='i:' then idleOnly=true end
-end
-if idleOnly then return 'idle' else return 'empty' end`;
+/// 'active' (any live `w:`/`b:` somebody has used), 'unused' (connected, but
+/// nobody has used it yet), 'idle' (only live `i:`) or 'empty'.
+enum string AWAY_LEASE_SAMPLE_LUA = LUA_CLASSIFY ~ `return verdict`;
 
 /// Counted engine sample for minimum-client policies (simple_away
 /// MinClients). Same verdict contract as `AWAY_LEASE_SAMPLE_LUA`, plus the
-/// live lease count as a second word: exactly `'unknown 0'`,
-/// `'active <n>'`, `'idle <n>'` or `'empty 0'`, where `<n>` counts live
-/// `w:`/`b:`/`i:` members (the `seen` sentinel excluded). One round trip:
-/// a minimum-client threshold never costs a second read.
-enum string AWAY_LEASE_SAMPLE_VERBOSE_LUA = LUA_NOW_MS ~ `redis.call('ZREMRANGEBYSCORE',KEYS[1],1,nowMs)
-if not redis.call('ZSCORE',KEYS[1],'seen') then return 'unknown 0' end
-local members=redis.call('ZRANGE',KEYS[1],0,-1)
-local live=0
-local idleOnly=false
-local verdict='empty'
-for _,m in ipairs(members) do
-local p=string.sub(m,1,2)
-if p=='w:' or p=='b:' then verdict='active' live=live+1
-elseif p=='i:' then idleOnly=true live=live+1 end
-end
-if verdict=='active' then return verdict..' '..live end
-if idleOnly then return 'idle '..live end
-return 'empty 0'`;
+/// live lease count as a second word (`'active 2'`, `'empty 0'`). One round
+/// trip: a minimum-client threshold never costs a second read.
+enum string AWAY_LEASE_SAMPLE_VERBOSE_LUA = LUA_CLASSIFY ~ `return verdict..' '..live`;
 
 /// Pure classification of a lease member list (sentinel included), mirroring
 /// `AWAY_LEASE_SAMPLE_LUA` without Redis. For unit tests and documentation;
@@ -134,27 +110,10 @@ return 'empty 0'`;
 /// the writers always mark `seen`, so a sentinel-less set is not a state the
 /// engine may act on.
 string awayLeaseState(string[] members) @safe pure nothrow {
-    bool seen = false;
-    foreach (m; members)
-        if (m == AWAY_SEEN_SENTINEL) {
-            seen = true;
-            break;
-        }
-    if (!seen)
-        return "unknown";
-    bool idleOnly = false;
-    foreach (m; members) {
-        if (m == AWAY_SEEN_SENTINEL)
-            continue;
-        if (m.length > 2 && (m[0 .. 2] == AWAY_ACTIVE_PREFIX || m[0 .. 2] == AWAY_BNC_PREFIX))
-            return "active";
-        if (m.length > 2 && m[0 .. 2] == AWAY_IDLE_PREFIX)
-            idleOnly = true;
-    }
-    return idleOnly ? "idle" : "empty";
+    return classifyAwayLeaseCount(members).verdict;
 }
 
-@("awayLeaseState mirrors the sample script: unknown, active, idle, empty")
+@("awayLeaseState mirrors the sample script: unknown, active, unused, idle, empty")
 unittest {
     assert(awayLeaseState(null) == "unknown");
     assert(awayLeaseState(["w:abc"]) == "unknown", "members without a sentinel stay unknown");
@@ -164,6 +123,12 @@ unittest {
     assert(awayLeaseState(["seen", "i:a", "w:b"]) == "active");
     assert(awayLeaseState(["seen", "b:sid"]) == "active");
     assert(awayLeaseState(["seen", "w:a", "i:b", "b:c"]) == "active");
+    // Connected but never used: nobody is back, and nobody has left either.
+    assert(awayLeaseState(["seen", "w:u:a"]) == "unused");
+    assert(awayLeaseState(["seen", "b:u:sid", "i:a"]) == "unused");
+    assert(awayLeaseState(["seen", "w:u:a", "w:b"]) == "active");
+    // An iOS lease carries its own tag and always counts as used.
+    assert(awayLeaseState(["seen", "w:ios:a", "w:u:b"]) == "active");
     // A bare "seen" prefix lookalike with no colon is not a member of any class.
     assert(awayLeaseState(["seen", "w"]) == "empty");
 }
@@ -186,24 +151,24 @@ AwayLeaseCount classifyAwayLeaseCount(string[] members) @safe pure nothrow {
     if (!seen)
         return AwayLeaseCount("unknown", 0);
     long live;
-    bool active, idleOnly;
+    bool active, unused, idle;
     foreach (m; members) {
         if (m.length < 2)
             continue;
         const p = m[0 .. 2];
         if (p == AWAY_ACTIVE_PREFIX || p == AWAY_BNC_PREFIX) {
-            active = true;
-            ++live;
+            if (m.length >= 4 && m[2 .. 4] == AWAY_UNUSED_TAG)
+                unused = true;
+            else
+                active = true;
         } else if (p == AWAY_IDLE_PREFIX) {
-            idleOnly = true;
-            ++live;
+            idle = true;
+        } else {
+            continue;
         }
+        ++live;
     }
-    if (active)
-        return AwayLeaseCount("active", live);
-    if (idleOnly)
-        return AwayLeaseCount("idle", live);
-    return AwayLeaseCount("empty", 0);
+    return AwayLeaseCount(active ? "active" : unused ? "unused" : idle ? "idle" : "empty", live);
 }
 
 @("classifyAwayLeaseCount mirrors the verbose script: verdict plus live count")
@@ -217,4 +182,5 @@ unittest {
     assert(classifyAwayLeaseCount(["seen", "i:a", "w:b"]) == AwayLeaseCount("active", 2));
     assert(classifyAwayLeaseCount(["seen", "b:sid"]) == AwayLeaseCount("active", 1));
     assert(classifyAwayLeaseCount(["seen", "w:a", "i:b", "b:c"]) == AwayLeaseCount("active", 3));
+    assert(classifyAwayLeaseCount(["seen", "w:u:a", "i:b"]) == AwayLeaseCount("unused", 2));
 }
