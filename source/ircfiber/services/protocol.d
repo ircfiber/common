@@ -16,6 +16,7 @@ enum ServiceAction {
     channelTopicSet, channelTopicLock, channelKeepTopic, channelModeLockList, channelModeLockChange,
     channelAkickList, channelAkickAdd, channelAkickRemove,
     botList, botInfo, botAssign, botUnassign, botGreet, botFantasy,
+    relayStatus, relayPair, relayApprove, relayDirection, relayPause, relayResume, relayDisconnect,
     accountInfo, accountIdentify, accountRegister, accountConfirm, accountGroups, accountGroup,
     accountRecover, accountPrivacy,
     accountSettings, accountSet, accountConfirmEmail, accountUngroup, accountDrop, accountLogout,
@@ -36,6 +37,9 @@ enum LockChange { add, remove, set }
 enum PrivacyField { email, status, mask, quit }
 /// `unlisted` is NickServ `SET PRIVATE` (`private` is a D keyword).
 enum AccountSetOption { display, protect, autoop, keepmodes, unlisted, greet, language, email }
+/// Which way a relay copies messages. `in` is a D keyword, so the browser's
+/// `in` is converted by `relayDirectionFrom`/`relayDirectionName`.
+enum RelayDirection { in_, both }
 
 struct EmptyParams {}
 struct ChannelParams { string channel; }
@@ -48,6 +52,7 @@ struct ModeLockParams { string channel; LockChange change; string modes; }
 struct AkickAddParams { string channel; string mask; string reason; }
 struct AkickRemoveParams { string channel; string entry; }
 struct BotAssignParams { string channel; string bot; }
+struct RelayDirectionParams { string channel; RelayDirection direction; }
 struct IdentifyParams { string account; string password; }
 struct RegisterParams { string password; string email; string account; }
 struct ConfirmParams { string code; string account; }
@@ -270,6 +275,9 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.channelAkickRemove: return ServiceId.chanServ;
         case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.botAssign:
         case ServiceAction.botUnassign: case ServiceAction.botGreet: case ServiceAction.botFantasy:
+        case ServiceAction.relayStatus: case ServiceAction.relayPair: case ServiceAction.relayApprove:
+        case ServiceAction.relayDirection: case ServiceAction.relayPause: case ServiceAction.relayResume:
+        case ServiceAction.relayDisconnect:
             return ServiceId.botServ;
         case ServiceAction.accountInfo: case ServiceAction.accountIdentify: case ServiceAction.accountRegister:
         case ServiceAction.accountConfirm: case ServiceAction.accountGroups: case ServiceAction.accountGroup:
@@ -296,7 +304,8 @@ bool isMutation(ServiceAction action) pure nothrow {
     switch (action) {
         case ServiceAction.discover: case ServiceAction.channelInfo: case ServiceAction.channelAccessList:
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
-        case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.accountInfo:
+        case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.relayStatus:
+        case ServiceAction.accountInfo:
         case ServiceAction.accountGroups: case ServiceAction.hostInfo: case ServiceAction.memoList:
         case ServiceAction.operStats: case ServiceAction.akillList: case ServiceAction.akillView:
         case ServiceAction.hostWaiting: case ServiceAction.globalQueue: case ServiceAction.memoIgnoreList:
@@ -359,7 +368,9 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.memoList: return decode!MemoListParams(j, ["channel"]);
         case ServiceAction.channelInfo: case ServiceAction.channelAccessList:
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
-        case ServiceAction.botInfo: case ServiceAction.botUnassign: return decode!ChannelParams(j);
+        case ServiceAction.botInfo: case ServiceAction.botUnassign:
+        case ServiceAction.relayStatus: case ServiceAction.relayApprove: case ServiceAction.relayPause:
+        case ServiceAction.relayResume: case ServiceAction.relayDisconnect: return decode!ChannelParams(j);
         case ServiceAction.accountInfo: {
             auto result = decode!AccountParams(j, ["account", "targetNick"]);
             enforce(result["account"].get!string.length || result["targetNick"].get!string.length,
@@ -394,6 +405,7 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.channelAkickAdd: return decode!AkickAddParams(j);
         case ServiceAction.channelAkickRemove: return decode!AkickRemoveParams(j);
         case ServiceAction.botAssign: return decode!BotAssignParams(j);
+        case ServiceAction.relayPair: case ServiceAction.relayDirection: return decode!RelayDirectionParams(j);
         case ServiceAction.accountIdentify: return decode!IdentifyParams(j);
         case ServiceAction.accountRegister: return decode!RegisterParams(j, ["email", "account"]);
         case ServiceAction.accountConfirm: return decode!ConfirmParams(j, ["account"]);
@@ -460,6 +472,18 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.hostActivate: return decode!HostActivateParams(j);
         case ServiceAction.hostReject: return decode!HostRejectParams(j, ["reason"]);
         case ServiceAction.globalSend: return decode!GlobalSendParams(j);
+    }
+}
+
+RelayDirection relayDirectionFrom(string wire) {
+    enforce(wire == "in" || wire == "both", "Invalid relay direction");
+    return wire == "in" ? RelayDirection.in_ : RelayDirection.both;
+}
+
+string relayDirectionName(RelayDirection direction) pure nothrow @safe @nogc {
+    final switch (direction) {
+        case RelayDirection.in_: return "in";
+        case RelayDirection.both: return "both";
     }
 }
 
@@ -552,6 +576,9 @@ private Json decode(T)(Json j, string[] optional = []) {
             enforce(value.type == Json.Type.int_ && value.get!long >= 0
                 && value.get!long <= uint.max, "Invalid service number");
             result[field] = value;
+        } else static if (is(F == RelayDirection)) {
+            enforce(value.type == Json.Type.string, "Invalid service enumeration");
+            result[field] = Json(relayDirectionName(relayDirectionFrom(value.get!string)));
         } else {
             enforce(value.type == Json.Type.string, "Invalid service enumeration");
             auto parsed = value.get!string.to!F;
@@ -734,6 +761,43 @@ private string optionalString(Json j, string key) {
         Json(["account": Json("acct"), "password": Json("legacy spaces")])));
     assertThrown(validateParams(ServiceAction.accountRegister,
         Json(["password": Json("valid"), "account": Json("*")])));
+}
+
+@("relay parameters keep the browser's direction words and reject anything else") unittest {
+    import std.exception : assertThrown;
+    import std.uuid : randomUUID;
+    auto channel = Json(["channel": Json("#c")]);
+    Json directed(string direction) {
+        return Json(["channel": Json("#c"), "direction": Json(direction)]);
+    }
+    foreach (action; [ServiceAction.relayStatus, ServiceAction.relayApprove, ServiceAction.relayPause,
+            ServiceAction.relayResume, ServiceAction.relayDisconnect]) {
+        assert(validateParams(action, channel) == channel);
+        assertThrown(validateParams(action, directed("in")));
+        assertThrown(validateParams(action, Json.emptyObject));
+    }
+    foreach (action; [ServiceAction.relayPair, ServiceAction.relayDirection]) {
+        foreach (direction; ["in", "both"])
+            assert(validateParams(action, directed(direction)) == directed(direction));
+        foreach (direction; ["in_", "out", "IN", ""])
+            assertThrown(validateParams(action, directed(direction)));
+        assertThrown(validateParams(action, channel));
+        auto injected = directed("in");
+        injected["room"] = Json("Night Owls");
+        assertThrown(validateParams(action, injected));
+    }
+    foreach (action; [ServiceAction.relayPair, ServiceAction.relayApprove, ServiceAction.relayDirection,
+            ServiceAction.relayPause, ServiceAction.relayResume, ServiceAction.relayDisconnect])
+        assert(isMutation(action) && serviceFor(action) == ServiceId.botServ);
+    assert(!isMutation(ServiceAction.relayStatus) && serviceFor(ServiceAction.relayStatus) == ServiceId.botServ);
+
+    auto wire = Json(["requestId": Json(randomUUID().toString), "action": Json("relayPair"),
+        "params": directed("in"), "expectedConnectionEpoch": Json(randomUUID().toString),
+        "expectedActorAccount": Json("alice")]);
+    auto back = ServicesRequest.fromJson(ServicesRequest.fromJson(wire).toJson());
+    assert(back.action == ServiceAction.relayPair && back.params == directed("in"));
+    wire["expectedActorAccount"] = Json("");
+    assertThrown(ServicesRequest.fromJson(wire));
 }
 
 @("account hub parameters are strict before any NickServ line is built") unittest {
