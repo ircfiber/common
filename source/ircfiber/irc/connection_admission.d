@@ -22,17 +22,20 @@ local expiry = now + 180000
 `;
 
 // same() is sameAddress(). activeLimits() returns the learned limits still in
-// force, by exit address. A rule from before there was one per address has its
-// single limit at its own exit.
+// force, by exit address. An engine from before there was one per address knows
+// a single limit, at the rule's own exit. It keeps `limits` as it found it, so
+// after a rollback the newest limit is missing there.
 private enum limitsLua = `
 local function same(a,b)
   return a == b or a == string.gsub(b,'/ipv[46]$','') or b == string.gsub(a,'/ipv[46]$','')
 end
 local function activeLimits(rule)
-  local active = {}
-  for exit,l in pairs(rule.limits or {[rule.exit or '']={limit=rule.limit,untilMs=rule.learnedUntilMs}}) do
+  local active, listed = {}, rule.learnedUntilMs <= now
+  for exit,l in pairs(rule.limits or {}) do
     if l.untilMs > now then active[exit] = l end
+    if l.untilMs == rule.learnedUntilMs then listed = true end
   end
+  if not listed then active[rule.exit or ''] = {limit=rule.limit,untilMs=rule.learnedUntilMs} end
   return active
 end
 `;

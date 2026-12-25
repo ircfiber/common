@@ -515,6 +515,13 @@ void addressBudgets(RedisStorage store) {
     limits = refreshConnectionLeases(store, null)[network]["limits"];
     check(limits.length == 1 && limits["de-ber"]["limit"].get!long == 1,
         "a refusal elsewhere does not move the limit to the new exit");
+
+    // The same engine again, after a rollback: it leaves `limits` as they were.
+    db.del(leases);
+    db.hset(holds, network, `{"exit":"se-sto","limit":2,"learnedUntilMs":4102444800001,"blockedUntilMs":0,`
+        ~ `"limits":{"de-ber/ipv4":{"limit":1,"untilMs":4102444800000}}}`);
+    check(places("se-sto/ipv4") == 2 && places("se-sto/ipv6") == 2 && places("de-ber/ipv4") == 1
+        && places("de-ber/ipv6") == 3, "a limit learned after a rollback joins the ones known before");
 }
 
 void main() {

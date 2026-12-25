@@ -9,6 +9,8 @@ import std.string : indexOf, lastIndexOf, startsWith;
 /// Literal addresses and single-label names stand alone.
 string ircNetworkOf(string host) @safe pure {
     auto h = canonicalHost(host);
+    // Name lookups end at a NUL: what follows does not say whose server it is.
+    if (h.canFind('\0')) return h;
     if (h.startsWith("[")) {
         const end = h.indexOf(']');
         if (end > 0) return h[1 .. end];
@@ -86,6 +88,7 @@ unittest {
     assert(ircNetworkOf("irc.de.net") == "de.net");
     assert(ircNetworkOf("[2001:db8::1]:6697") == "2001:db8::1");
     assert(ircNetworkOf("192.0.2.1") == "192.0.2.1");
+    assert(ircNetworkOf("irc.example.org\0.undernet.org") != "undernet.org");
     assert(budgetExit("ipv6:2001:db8::1") == budgetExit("ipv6:2001:db8::2"));
     assert(budgetExit("slot:a", true) == budgetExit("slot:b", true));
 }
