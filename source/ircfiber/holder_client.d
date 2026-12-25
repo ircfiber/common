@@ -164,6 +164,10 @@ struct DialProxy {
 struct DialRequest {
     DialTag tag;
     string host;
+    /// One address of `host` to connect to instead of the name, so the family
+    /// is known. The holder checks certificates against what it dials, so this
+    /// excludes verified TLS.
+    string address;
     ushort port;
     /// `none` | `implicit` | `starttls`.
     string tls = "implicit";
@@ -223,6 +227,12 @@ struct DialRequest {
                 throw new HolderErrorException("bad_request", "invalid server certificate fingerprint");
         if (addressFamily != "any" && addressFamily != "ipv6")
             throw new HolderErrorException("bad_request", "unknown addressFamily");
+        if (address.length) {
+            import ircfiber.netaddr : isIpLiteral;
+            if (!isIpLiteral(address) || verifyServerCertificates || addressFamily != "any")
+                throw new HolderErrorException("bad_request",
+                    "a server address must be a literal, without certificate checks or a family restriction");
+        }
         if (addressFamily == "ipv6") {
             import core.sys.posix.arpa.inet : inet_pton;
             import core.sys.posix.sys.socket : AF_INET6;
@@ -246,7 +256,7 @@ struct DialRequest {
         auto j = Json.emptyObject;
         if (token.length) j["token"] = token;
         j["tag"] = tag.toJson();
-        j["host"] = host;
+        j["host"] = address.length ? address : host;
         j["port"] = cast(int) port;
         j["tls"] = tls;
         j["sni"] = sni;
@@ -1629,6 +1639,25 @@ unittest {
     try expectOk(`ERR {"code":"busy","msg":"already attached"}`);
     catch (HolderErrorException e) { threw = e.code == "busy"; }
     assert(threw);
+}
+
+@("DialRequest: a server address replaces the name on the wire, never with certificate checks")
+unittest {
+    import std.exception : assertThrown;
+    DialRequest req;
+    req.host = req.sni = "irc.example.net";
+    req.port = 6697;
+    assert(req.toJson("")["host"].get!string == "irc.example.net");
+    foreach (address; ["192.0.2.1", "2001:db8::1"]) {
+        req.address = address;
+        auto wire = req.toJson("");
+        assert(wire["host"].get!string == address && wire["sni"].get!string == "irc.example.net");
+    }
+    req.verifyServerCertificates = true;
+    assertThrown!HolderErrorException(req.toJson(""));
+    req.verifyServerCertificates = false;
+    req.address = "irc6.example.net";
+    assertThrown!HolderErrorException(req.toJson(""));
 }
 
 @("Nord DIAL serializes the generation acquired at beforeSend")
