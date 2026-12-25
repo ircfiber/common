@@ -448,6 +448,75 @@ void connectionBudgets(RedisStorage store) {
     check(!stillAdmitted(store, winners[0]), "a queued registration re-checks the block");
 }
 
+/// An exit's IPv4 and IPv6 address each have their own places and limits.
+void addressBudgets(RedisStorage store) {
+    import ircfiber.irc.connection_admission;
+    import ircfiber.irc.connection_limits;
+    import vibe.data.json : Json, parseJsonString;
+    const network = prefix ~ "addresses.example";
+    const leases = RedisKeys.connectionLeases(network), holds = RedisKeys.connectionHolds();
+    auto db = store.getDb();
+    scope(exit) { db.del(leases); db.hdel(holds, network); }
+    int people;
+    ConnectionLease last;
+    string claim(string exit) {
+        last = ConnectionLease(network, exit, "person-" ~ (++people).to!string);
+        return claimConnection(store, last, defaultExitLimit);
+    }
+    /// How many more people `exit` takes.
+    int places(string exit) {
+        int count;
+        while (claim(exit) == "ok") count++;
+        return count;
+    }
+    /// The last person is refused at `exit`; then the pause runs out.
+    Json refuseLast() {
+        recordRefusal(store, last, "ERROR :Closing Link: user (Connection limit exceeded from 192.0.2.5)", defaultExitLimit);
+        releaseConnection(store, last);
+        auto rule = parseJsonString(db.hget(holds, network).idup);
+        rule["blockedUntilMs"] = Json(0);
+        db.hset(holds, network, rule.toString());
+        return rule;
+    }
+    check(places("fi-hel/ipv4") == 3 && places("fi-hel/ipv6") == 3, "three places on each address of an exit");
+    check(places("fi-hel") == 0, "a dial by name could use either address, and both are full");
+    check(claim("de-ber") == "ok" && places("de-ber/ipv4") == 2 && places("de-ber/ipv6") == 2,
+        "a connection dialed by name takes a place on both addresses");
+
+    db.del(leases);
+    foreach (_; 0 .. 3) claim("fi-hel/ipv6");
+    auto rule = refuseLast();
+    check(rule["limit"].get!long == 2 && rule["learnedUntilMs"].get!long > 0,
+        "older readers still find the newest limit");
+    db.del(leases);
+    check(places("fi-hel/ipv6") == 2 && places("fi-hel/ipv4") == 3 && places("de-ber/ipv6") == 3,
+        "a refusal lowers the refused address only");
+    db.del(leases);
+    claim("de-ber/ipv4");
+    claim("de-ber");
+    claim("de-ber/ipv4");
+    refuseLast();
+    db.del(leases);
+    check(places("de-ber/ipv4") == 1, "connections that may be on the other address do not raise a limit");
+    check(places("fi-hel/ipv6") == 2, "a second refusal forgets nothing");
+    auto limits = refreshConnectionLeases(store, null)[network]["limits"];
+    check(limits.length == 2 && limits["fi-hel/ipv6"]["limit"].get!long == 2
+        && limits["de-ber/ipv4"]["limit"].get!long == 1, "the heartbeat reports a limit per address");
+
+    // What an engine from before this change left behind.
+    db.del(leases);
+    db.hset(holds, network, `{"exit":"de-ber","limit":1,"learnedUntilMs":4102444800000,"blockedUntilMs":0}`);
+    check(places("de-ber/ipv4") == 1 && places("de-ber/ipv6") == 1 && places("fi-hel/ipv4") == 3,
+        "a limit without an address holds for both addresses of its exit, not for other exits");
+    limits = refreshConnectionLeases(store, null)[network]["limits"];
+    check(limits.length == 1 && limits["de-ber"]["limit"].get!long == 1, "the heartbeat reports it the same way");
+    claim("se-sto/ipv6");
+    recordRefusal(store, last, "G-lined: spam", defaultExitLimit);
+    limits = refreshConnectionLeases(store, null)[network]["limits"];
+    check(limits.length == 1 && limits["de-ber"]["limit"].get!long == 1,
+        "a refusal elsewhere does not move the limit to the new exit");
+}
+
 void main() {
     url = environment.get("EGRESS_ADMISSION_REDIS_URL", "");
     if (url.length == 0) throw new Exception("set EGRESS_ADMISSION_REDIS_URL to a disposable Redis (redis://host:port)");
@@ -469,5 +538,6 @@ void main() {
     storageFailuresFailClosed(db);
     writesRefusedReadsWork(db);
     connectionBudgets(r);
-    writeln("egress admission Redis test: PASS (11 cases, including 40 concurrent connections)");
+    addressBudgets(r);
+    writeln("egress admission Redis test: PASS (12 cases, including 40 concurrent connections)");
 }

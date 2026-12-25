@@ -31,13 +31,43 @@ string ircNetworkOf(string host) @safe pure {
 /// same conservative budget on shared exits and networks without a grant.
 enum defaultExitLimit = 3;
 
-/// One budget for a dual-stack direct route and its native IPv6 allocations:
-/// neither a second address in the /64 nor a DNS family change adds seats.
+/// A native IPv6 allocation shares the direct route's budget: another address
+/// in the same /64 adds no seats.
 string budgetExit(string exit, bool sharedNord = false) @safe pure nothrow {
     // A Nord hostname can rotate or share a public IP with another endpoint.
     // Until there is proof of distinct addresses, count the pool as one.
     if (sharedNord) return "nordvpn";
     return exit.startsWith("ipv6:") ? "direct" : exit;
+}
+
+/// Where a network's IPv6 servers are listed, for the networks dialed by server
+/// address so that an exit's IPv4 and IPv6 places are used separately. "" for
+/// every other network: dial the name.
+string ipv6ServerName(string network) @safe pure nothrow @nogc {
+    switch (network) {
+        // The names people pick on Undernet have no IPv6 address of their own.
+        case "undernet.org": return "irc6.undernet.org";
+        case "dal.net": return "ipv6.dal.net";
+        default: return "";
+    }
+}
+
+/// One address of an exit, as budgets and bans name it: "fi-hel/ipv6".
+string exitAddress(string exit, string family) @safe pure nothrow {
+    return family.length ? exit ~ "/" ~ family : exit;
+}
+
+/// Can connections on both have the same address? One without a family was
+/// dialed by name and may use either address of its exit, so it counts on both.
+/// The admission scripts carry their own copy of this rule.
+bool sameAddress(string a, string b) @safe pure nothrow @nogc {
+    return a == b || a == exitOf(b) || b == exitOf(a);
+}
+
+private string exitOf(string address) @safe pure nothrow @nogc {
+    if (address.length < 5) return address;
+    const family = address[$ - 5 .. $];
+    return family == "/ipv4" || family == "/ipv6" ? address[0 .. $ - 5] : address;
 }
 
 bool singleBouncerLogin(string network) @safe pure nothrow {
@@ -58,4 +88,17 @@ unittest {
     assert(ircNetworkOf("192.0.2.1") == "192.0.2.1");
     assert(budgetExit("ipv6:2001:db8::1") == budgetExit("ipv6:2001:db8::2"));
     assert(budgetExit("slot:a", true) == budgetExit("slot:b", true));
+}
+
+@("An exit's two addresses count apart, a connection dialed by name on both")
+unittest {
+    const v4 = exitAddress("fi-hel", "ipv4"), v6 = exitAddress("fi-hel", "ipv6");
+    assert(exitAddress("fi-hel", "") == "fi-hel" && budgetExit(v6) == v6);
+    assert(sameAddress(v4, v4) && !sameAddress(v4, v6));
+    foreach (address; [v4, v6]) assert(sameAddress(address, "fi-hel") && sameAddress("fi-hel", address));
+    assert(!sameAddress(v6, exitAddress("de-ber", "ipv6")) && !sameAddress(v6, "de-ber"));
+    assert(!sameAddress("a", "b") && sameAddress("nordvpn", "nordvpn"));
+    foreach (host; ["us.undernet.org", "IRC6.Undernet.org"])
+        assert(ipv6ServerName(ircNetworkOf(host)) == "irc6.undernet.org");
+    assert(ipv6ServerName(ircNetworkOf("irc.dal.net")).length && !ipv6ServerName("libera.chat").length);
 }

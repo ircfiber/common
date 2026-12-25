@@ -21,10 +21,26 @@ local now = t[1]*1000 + math.floor(t[2]/1000)
 local expiry = now + 180000
 `;
 
+// same() is sameAddress(). activeLimits() returns the learned limits still in
+// force, by exit address. A rule from before there was one per address has its
+// single limit at its own exit.
+private enum limitsLua = `
+local function same(a,b)
+  return a == b or a == string.gsub(b,'/ipv[46]$','') or b == string.gsub(a,'/ipv[46]$','')
+end
+local function activeLimits(rule)
+  local active = {}
+  for exit,l in pairs(rule.limits or {[rule.exit or '']={limit=rule.limit,untilMs=rule.learnedUntilMs}}) do
+    if l.untilMs > now then active[exit] = l end
+  end
+  return active
+end
+`;
+
 // Claim only after looking at *all* leases, including pending registrations.
 // A new engine adopts a proven holder socket even when a limit was lowered.
 // Its fresh token fences late release and renewal by the previous engine.
-private enum changeLua = clockLua ~ `
+private enum changeLua = clockLua ~ limitsLua ~ `
 local op,network,route,id,token,owner = unpack(ARGV)
 local cap = tonumber(ARGV[7])
 local function put()
@@ -42,32 +58,39 @@ end
 local raw = redis.call('HGET',KEYS[2],network)
 local rule = raw and cjson.decode(raw) or {blockedUntilMs=0,learnedUntilMs=0,limit=0}
 local learned = rule.learnedUntilMs > now
-if learned then cap = math.min(cap,rule.limit) end
+local limits = activeLimits(rule)
+for exit,l in pairs(limits) do
+  if same(exit,route) then cap = math.min(cap,l.limit) end
+end
 if op == 'check' then
   if not ours or cjson.decode(previous).expires <= now then return 'lost' end
   if rule.blockedUntilMs > now then return 'blocked' end
   return 'ok'
 end
-local used, duplicate, probing = 0,false,false
+local used, known, duplicate, probing = 0,0,false,false
 local members = redis.call('HGETALL',KEYS[1])
 for i=1,#members,2 do
   local a = cjson.decode(members[i+1])
   if a.expires <= now then redis.call('HDEL',KEYS[1],members[i])
   else
-    if a.route == route then used = used+1 end
+    if same(a.route,route) then used = used+1 end
+    if a.route == route then known = known+1 end
     if members[i] == id or (owner ~= '' and a.owner == owner) then duplicate = true end
     if members[i] == 'probe' then probing = true end
   end
 end
 if op == 'refuse' then
+  rule.limits = limits
   local hold = tonumber(ARGV[8])
   if now+hold >= rule.blockedUntilMs then
     rule.blockedUntilMs = now+hold
     rule.exit = route
   end
   if ARGV[9] == '1' and ours then
-    rule.limit = math.min(cap,math.max(1,used-1))
+    -- Only connections known to be on this address prove how many it takes.
+    rule.limit = math.min(cap,math.max(1,known-1))
     rule.learnedUntilMs = now+7*86400000
+    limits[route] = {limit=rule.limit,untilMs=rule.learnedUntilMs}
   end
   redis.call('HSET',KEYS[2],network,cjson.encode(rule))
   return 'ok'
@@ -130,7 +153,7 @@ ConnectionLease reserveProbe(RedisStorage redis, string host, string exit) {
 // One bounded pass per heartbeat, not one Redis round trip per socket. Never
 // overwrite a different token on renewal. Return the unexpired rules as part
 // of the same operation, including blocked networks with no remaining users.
-private enum heartbeatLua = clockLua ~ `
+private enum heartbeatLua = clockLua ~ limitsLua ~ `
 for i=2,#KEYS do
   local p=(i-2)*4+1
   local id,token,route,owner=unpack(ARGV,p,p+3)
@@ -146,7 +169,10 @@ for i=1,#rules,2 do
   local r=cjson.decode(rules[i+1])
   if r.blockedUntilMs <= now and r.learnedUntilMs <= now then
     redis.call('HDEL',KEYS[1],rules[i])
-  else active[rules[i]]=r end
+  else
+    r.limits = activeLimits(r)
+    active[rules[i]] = r
+  end
 end
 return cjson.encode(active)
 `;
