@@ -35,7 +35,10 @@ local function activeLimits(rule)
     if l.untilMs > now then active[exit] = l end
     if l.untilMs == rule.learnedUntilMs then listed = true end
   end
-  if not listed then active[rule.exit or ''] = {limit=rule.limit,untilMs=rule.learnedUntilMs} end
+  local exit = rule.exit or ''
+  if not listed and not (active[exit] and active[exit].limit <= rule.limit) then
+    active[exit] = {limit=rule.limit,untilMs=rule.learnedUntilMs}
+  end
   return active
 end
 `;
@@ -70,36 +73,43 @@ if op == 'check' then
   if rule.blockedUntilMs > now then return 'blocked' end
   return 'ok'
 end
-local used, known, duplicate, probing = 0,0,false,false
+local used, others, duplicate, probing = 0,0,false,false
 local members = redis.call('HGETALL',KEYS[1])
 for i=1,#members,2 do
   local a = cjson.decode(members[i+1])
   if a.expires <= now then redis.call('HDEL',KEYS[1],members[i])
   else
     if same(a.route,route) then used = used+1 end
-    if a.route == route then known = known+1 end
+    if a.route == route and members[i] ~= id then others = others+1 end
     if members[i] == id or (owner ~= '' and a.owner == owner) then duplicate = true end
     if members[i] == 'probe' then probing = true end
   end
 end
 if op == 'refuse' then
-  rule.limits = limits
   local hold = tonumber(ARGV[8])
   if now+hold >= rule.blockedUntilMs then
     rule.blockedUntilMs = now+hold
     rule.exit = route
   end
-  if ARGV[9] == '1' and ours then
-    -- Only connections known to be on this address prove how many it takes.
-    rule.limit = math.min(cap,math.max(1,known-1))
-    rule.learnedUntilMs = now+7*86400000
-    limits[route] = {limit=rule.limit,untilMs=rule.learnedUntilMs}
+  if ARGV[9] == '1' then
+    if ours then
+      -- Only connections known to be on this address prove how many it takes.
+      rule.limit = math.max(1,math.min(cap,others))
+      rule.learnedUntilMs = now+7*86400000
+      limits[route] = {limit=rule.limit,untilMs=rule.learnedUntilMs}
+    end
+  elseif others == 0 and string.find(route,'/ipv[46]$') then
+    -- A ban on the address, or it would have ended the others there. Whoever
+    -- connects first after the pause must not run into it again.
+    limits[route] = {limit=0,untilMs=now+30*86400000}
   end
+  rule.limits = limits
   redis.call('HSET',KEYS[2],network,cjson.encode(rule))
   return 'ok'
 end
 if rule.blockedUntilMs > now then return 'blocked' end
 if duplicate then return 'duplicate' end
+if cap == 0 then return 'banned' end
 if probing or used >= cap or (id == 'probe' and (used > 0 or learned)) then return 'full' end
 return put()
 `;
@@ -114,6 +124,8 @@ private string change(RedisStorage redis, const ref ConnectionLease lease, strin
     return result.front.idup;
 }
 
+/// "ok", or why not: "blocked" (the network is paused), "duplicate" (this person
+/// is connected), "banned" (this address, see recordRefusal) or "full".
 string claimConnection(RedisStorage redis, ref ConnectionLease lease, int limit, bool adopt = false) {
     enforce(lease.network.length && lease.exit.length && lease.id.length && limit > 0,
         "Incomplete connection admission request");
@@ -136,6 +148,7 @@ void releaseConnection(RedisStorage redis, const ref ConnectionLease lease) {
 
 /// Confirmed blocks pause new dials on *every* server and exit of this IRC
 /// network. A capacity rejection is not permission to retry on another IP.
+/// A banned address gets no connection to this network for 30 days.
 long recordRefusal(RedisStorage redis, const ref ConnectionLease lease, string text, int limit) {
     const learn = isConnectionLimit(text);
     const duration = isBanError(text) || !learn ? 86_400_000L : 1_800_000L;
@@ -170,10 +183,10 @@ local rules = redis.call('HGETALL',KEYS[1])
 local active = {}
 for i=1,#rules,2 do
   local r=cjson.decode(rules[i+1])
-  if r.blockedUntilMs <= now and r.learnedUntilMs <= now then
+  r.limits = activeLimits(r)
+  if r.blockedUntilMs <= now and not next(r.limits) then
     redis.call('HDEL',KEYS[1],rules[i])
   else
-    r.limits = activeLimits(r)
     active[rules[i]] = r
   end
 end

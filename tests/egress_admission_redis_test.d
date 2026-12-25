@@ -469,9 +469,9 @@ void addressBudgets(RedisStorage store) {
         while (claim(exit) == "ok") count++;
         return count;
     }
-    /// The last person is refused at `exit`; then the pause runs out.
-    Json refuseLast() {
-        recordRefusal(store, last, "ERROR :Closing Link: user (Connection limit exceeded from 192.0.2.5)", defaultExitLimit);
+    /// The last person is refused; then the pause runs out.
+    Json refuseLast(string text = "ERROR :Closing Link: user (Connection limit exceeded from 192.0.2.5)") {
+        recordRefusal(store, last, text, defaultExitLimit);
         releaseConnection(store, last);
         auto rule = parseJsonString(db.hget(holds, network).idup);
         rule["blockedUntilMs"] = Json(0);
@@ -513,8 +513,8 @@ void addressBudgets(RedisStorage store) {
     claim("se-sto/ipv6");
     recordRefusal(store, last, "G-lined: spam", defaultExitLimit);
     limits = refreshConnectionLeases(store, null)[network]["limits"];
-    check(limits.length == 1 && limits["de-ber"]["limit"].get!long == 1,
-        "a refusal elsewhere does not move the limit to the new exit");
+    check(limits.length == 2 && limits["de-ber"]["limit"].get!long == 1 && limits["se-sto/ipv6"]["limit"].get!long == 0,
+        "a ban elsewhere does not move the limit to the new exit");
 
     // The same engine again, after a rollback: it leaves `limits` as they were.
     db.del(leases);
@@ -522,6 +522,29 @@ void addressBudgets(RedisStorage store) {
         ~ `"limits":{"de-ber/ipv4":{"limit":1,"untilMs":4102444800000}}}`);
     check(places("se-sto/ipv4") == 2 && places("se-sto/ipv6") == 2 && places("de-ber/ipv4") == 1
         && places("de-ber/ipv6") == 3, "a limit learned after a rollback joins the ones known before");
+
+    enum ban = "A-banned: [AKILL ID:1-a] Mass advertising is not allowed";
+    db.del(leases);
+    db.hdel(holds, network);
+    claim("direct/ipv6");
+    refuseLast();
+    claim("direct/ipv6");
+    refuseLast(ban);
+    limits = refreshConnectionLeases(store, null)[network]["limits"];
+    check(limits.length == 1 && limits["direct/ipv6"]["limit"].get!long == 0,
+        "a banned address is remembered after the pause, also when it had a limit before");
+    check(claim("direct/ipv6") == "banned" && claim("direct") == "banned" && places("direct/ipv4") == 3
+        && claim("direct/ipv4") == "full" && places("de-ber/ipv6") == 3,
+        "nobody is sent to it again, and the exit's other address stays open");
+    db.del(leases);
+    db.hdel(holds, network);
+    claim("fi-hel/ipv6");
+    claim("fi-hel/ipv6");
+    refuseLast(ban);
+    claim("se-sto");
+    refuseLast(ban);
+    check(places("fi-hel/ipv6") == 2 && places("se-sto") == 3 && !refreshConnectionLeases(store, null).length,
+        "one that others are on, or that is not known for sure, is not closed");
 }
 
 void main() {
