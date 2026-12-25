@@ -527,11 +527,14 @@ void addressBudgets(RedisStorage store) {
     db.del(leases);
     db.hdel(holds, network);
     claim("direct/ipv6");
+    refuseLast();
+    claim("direct/ipv6");
     refuseLast(ban);
     limits = refreshConnectionLeases(store, null)[network]["limits"];
     check(limits.length == 1 && limits["direct/ipv6"]["limit"].get!long == 0,
-        "a banned address is remembered after the pause");
-    check(places("direct/ipv6") == 0 && places("direct") == 0 && places("direct/ipv4") == 3 && places("de-ber/ipv6") == 3,
+        "a banned address is remembered after the pause, also when it had a limit before");
+    check(claim("direct/ipv6") == "banned" && claim("direct") == "banned" && places("direct/ipv4") == 3
+        && claim("direct/ipv4") == "full" && places("de-ber/ipv6") == 3,
         "nobody is sent to it again, and the exit's other address stays open");
     db.del(leases);
     db.hdel(holds, network);

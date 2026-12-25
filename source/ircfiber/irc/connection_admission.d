@@ -35,7 +35,10 @@ local function activeLimits(rule)
     if l.untilMs > now then active[exit] = l end
     if l.untilMs == rule.learnedUntilMs then listed = true end
   end
-  if not listed then active[rule.exit or ''] = {limit=rule.limit,untilMs=rule.learnedUntilMs} end
+  local exit = rule.exit or ''
+  if not listed and not (active[exit] and active[exit].limit <= rule.limit) then
+    active[exit] = {limit=rule.limit,untilMs=rule.learnedUntilMs}
+  end
   return active
 end
 `;
@@ -106,6 +109,7 @@ if op == 'refuse' then
 end
 if rule.blockedUntilMs > now then return 'blocked' end
 if duplicate then return 'duplicate' end
+if cap == 0 then return 'banned' end
 if probing or used >= cap or (id == 'probe' and (used > 0 or learned)) then return 'full' end
 return put()
 `;
@@ -120,6 +124,8 @@ private string change(RedisStorage redis, const ref ConnectionLease lease, strin
     return result.front.idup;
 }
 
+/// "ok", or why not: "blocked" (the network is paused), "duplicate" (this person
+/// is connected), "banned" (this address, see recordRefusal) or "full".
 string claimConnection(RedisStorage redis, ref ConnectionLease lease, int limit, bool adopt = false) {
     enforce(lease.network.length && lease.exit.length && lease.id.length && limit > 0,
         "Incomplete connection admission request");
