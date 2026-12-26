@@ -15,7 +15,7 @@ enum ServiceAction {
     channelInfo, channelRegister, channelAccessList, channelAccessSet, channelAccessRemove,
     channelTopicSet, channelTopicLock, channelKeepTopic, channelModeLockList, channelModeLockChange,
     channelAkickList, channelAkickAdd, channelAkickRemove,
-    botList, botInfo, botAssign, botUnassign, botGreet, botFantasy,
+    botList, botInfo, botAssign, botUnassign, botAdd, botRemove, botMain, botGreet, botFantasy,
     relayStatus, relayPair, relayApprove, relayDirection, relayPause, relayResume, relayDisconnect,
     accountInfo, accountIdentify, accountRegister, accountConfirm, accountGroups, accountGroup,
     accountRecover, accountPrivacy,
@@ -63,6 +63,8 @@ struct PrivacyParams { PrivacyField field; bool enabled; }
 struct AccountSetParams { AccountSetOption option; string value; }
 struct EmailCodeParams { string code; }
 struct NickParams { string nick; }
+/// Atheme 7.2 asks for the password before it drops an account; other services never do.
+struct DropParams { string nick; string password; }
 struct FingerprintParams { string fingerprint; }
 struct AjoinAddParams { string channels; string key; }
 struct AjoinDelParams { string channel; }
@@ -274,7 +276,8 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.channelAkickList: case ServiceAction.channelAkickAdd:
         case ServiceAction.channelAkickRemove: return ServiceId.chanServ;
         case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.botAssign:
-        case ServiceAction.botUnassign: case ServiceAction.botGreet: case ServiceAction.botFantasy:
+        case ServiceAction.botUnassign: case ServiceAction.botAdd: case ServiceAction.botRemove:
+        case ServiceAction.botMain: case ServiceAction.botGreet: case ServiceAction.botFantasy:
         case ServiceAction.relayStatus: case ServiceAction.relayPair: case ServiceAction.relayApprove:
         case ServiceAction.relayDirection: case ServiceAction.relayPause: case ServiceAction.relayResume:
         case ServiceAction.relayDisconnect:
@@ -335,7 +338,7 @@ bool isAuthentication(ServiceAction action) pure nothrow {
         || action == ServiceAction.accountDrop;
 }
 
-/// Anope tokenizes command parameters; reject text it would silently normalize.
+/// Services split a command at spaces; reject text they would silently normalize.
 bool canonicalServicesSpacing(string text) @safe pure nothrow @nogc {
     if (!text.length) return true;
     if (text[0] == ' ' || text[$ - 1] == ' ') return false;
@@ -404,7 +407,8 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.channelModeLockChange: return decode!ModeLockParams(j, ["modes"]);
         case ServiceAction.channelAkickAdd: return decode!AkickAddParams(j);
         case ServiceAction.channelAkickRemove: return decode!AkickRemoveParams(j);
-        case ServiceAction.botAssign: return decode!BotAssignParams(j);
+        case ServiceAction.botAssign: case ServiceAction.botAdd: case ServiceAction.botRemove:
+        case ServiceAction.botMain: return decode!BotAssignParams(j);
         case ServiceAction.relayPair: case ServiceAction.relayDirection: return decode!RelayDirectionParams(j);
         case ServiceAction.accountIdentify: return decode!IdentifyParams(j);
         case ServiceAction.accountRegister: return decode!RegisterParams(j, ["email", "account"]);
@@ -418,7 +422,8 @@ Json validateParams(ServiceAction action, Json j) {
             return result;
         }
         case ServiceAction.accountConfirmEmail: return decode!EmailCodeParams(j);
-        case ServiceAction.accountUngroup: case ServiceAction.accountDrop: return decode!NickParams(j);
+        case ServiceAction.accountUngroup: return decode!NickParams(j);
+        case ServiceAction.accountDrop: return decode!DropParams(j, ["password"]);
         case ServiceAction.accountCertDel: {
             auto result = decode!FingerprintParams(j);
             enforce(isFingerprintText(result["fingerprint"].get!string), "Invalid certificate fingerprint");
