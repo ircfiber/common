@@ -13,6 +13,8 @@ import vibe.db.redis.redis;
 import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : normalizeChannelName;
 import ircfiber.storage.redis : RedisStorage;
+import ircfiber.db.history_page : HistoryBoundary, HistoryRow, HistoryTierPage, compareHistoryBoundaries,
+    historyRowBeyond, historyRowId;
 import ircfiber.db.history_visibility : HistoryReadScope, HistoryReadBatch, historyReadScope;
 
 /// Redis keys prove the network for old rows; explicit row identity must agree.
@@ -287,6 +289,92 @@ private void appendReplyReactionTags(ref Json msg, ref const(IRCRawEvent) event)
             msg[field[0]] = Json(sanitizeUtf8(text));
             break;
         }
+    }
+}
+
+/// One read of a buffer's hot list, paged in the archive's row order. Physical
+/// list order is arrival order, which CHATHISTORY backfills break.
+struct HotHistory {
+    private const(ubyte[])[] rows;
+    private string serverId, networkId, channel;
+    private HistoryReadScope view;
+
+    /// The hot half of `MessageRepository.readHistoryTier`; only visible rows.
+    /// May return more than `limit`: rows sharing a time are never split.
+    HistoryTierPage page(HistoryBoundary edge, bool newer, size_t limit) @trusted {
+        struct Candidate {
+            long timestamp;
+            size_t index;
+        }
+        Candidate[] candidates;
+        foreach (i, raw; rows) {
+            long timestamp;
+            if (!BufferManager.scanRowTimestamp(raw, timestamp)) {
+                HistoryRow row;
+                if (!parse(raw, row)) continue;
+                timestamp = row.at.timestampMs;
+            }
+            if (newer ? timestamp < edge.timestampMs : timestamp > edge.timestampMs) continue;
+            // The direct floor is never above the public one.
+            if (view.allows(timestamp, true)) candidates ~= Candidate(timestamp, i);
+        }
+        // Rows of one time in arrival order, so the first stored one wins a
+        // shared row id, as it does in the archive.
+        candidates.sort!((a, b) => a.timestamp != b.timestamp
+            ? (newer ? a.timestamp < b.timestamp : a.timestamp > b.timestamp) : a.index > b.index);
+        HistoryTierPage result;
+        for (size_t i = 0; i < candidates.length;) {
+            if (result.rows.length >= limit) {
+                result.more = true;
+                break;
+            }
+            const timestamp = candidates[i].timestamp;
+            const tie = result.rows.length;
+            for (; i < candidates.length && candidates[i].timestamp == timestamp; i++) {
+                HistoryRow row;
+                if (parse(rows[candidates[i].index], row) && historyRowBeyond(row.at, edge, newer)
+                        && !(channel != "_server" && BufferManager.isScrollbackNoiseRow(row.payload)))
+                    result.rows ~= row;
+            }
+            result.rows[tie .. $].sort!((a, b) {
+                const order = compareHistoryBoundaries(a.at, b.at);
+                return newer ? order < 0 : order > 0;
+            }, SwapStrategy.stable);
+        }
+        return result;
+    }
+
+    /// The visible row with this eid or, for a zero eid, this msgid.
+    bool find(long eid, string msgid, out HistoryBoundary boundary) @trusted {
+        const digits = eid > 0 ? eid.to!string : "";
+        foreach (raw; rows) {
+            if (digits.length && !(cast(const(char)[]) raw).canFind(digits)) continue;
+            HistoryRow row;
+            if (!parse(raw, row) || (eid > 0 ? row.at.eid != eid : row.at.msgid != msgid)) continue;
+            boundary = row.at;
+            return true;
+        }
+        return false;
+    }
+
+    private bool parse(const(ubyte)[] raw, out HistoryRow row) @trusted {
+        try {
+            auto text = sanitizeUtf8(cast(string) raw);
+            row.payload = parseJson(text);
+            if (!historyHotRowVisible(row.payload, view)) return false;
+        } catch (Exception e) {
+            logWarn("Failed to parse scrollback message: %s", e.msg);
+            return false;
+        }
+        row.at.timestampMs = hotHistoryNumber(row.payload, "t");
+        const eid = hotHistoryNumber(row.payload, "eid");
+        row.at.hasEid = eid > 0;
+        if (row.at.hasEid) row.at.eid = eid;
+        if (auto m = "m" in row.payload)
+            if (m.type == Json.Type.string) row.at.msgid = m.get!string;
+        row.at.storageId = historyRowId(serverId, networkId, channel, row.at.timestampMs, eid, row.at.msgid);
+        row.at.exact = true;
+        return true;
     }
 }
 
@@ -711,6 +799,25 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
             if (legacyRes.length > 0) return legacyRes;
         }
         return res;
+    }
+
+    /// Loads a buffer's hot list for directional paging. Empty `serverId` reads
+    /// the legacy non-namespaced key. A private buffer without a list of its own
+    /// falls back to the `#`-prefixed one, as `getRecent` does.
+    HotHistory hotHistory(string serverId, string networkId, string channel,
+                          HistoryReadScope* view = null) @trusted {
+        auto hot = HotHistory(null, serverId, networkId, normalizeChannel(channel), hotHistoryScope(networkId, view));
+        const prefix = KEY_PREFIX ~ (serverId.length ? serverId ~ ":" : "") ~ networkId ~ ":";
+        auto db = redis.getDb();
+        void load(string name) {
+            foreach (raw; db.lrange!(ubyte[])(prefix ~ name, 0, MAX_SCROLLBACK - 1)) hot.rows ~= raw;
+        }
+        load(hot.channel);
+        if (!hot.rows.length && hot.channel.length && !"#&+!".canFind(hot.channel[0])) {
+            import std.uni : toLower;
+            load("#" ~ hot.channel.toLower());
+        }
+        return hot;
     }
 
     /// Chat entries (PRIVMSG / NOTICE / INVITE / WALLOPS) strictly newer than
