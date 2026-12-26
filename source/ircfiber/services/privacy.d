@@ -88,7 +88,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             switch (verb) {
                 // Anope 1.x/Atheme channel passwords; never sent by this UI,
                 // but a pasted one must not be echoed either.
-                case "IDENTIFY": case "GETKEY": case "ENTRYMSG": case "SEEN": case "TAXONOMY":
+                case "IDENTIFY": case "GETKEY": case "ENTRYMSG": case "SEEN": case "TAXONOMY": case "WHY":
                     return true;
                 case "SET": {
                     // SET <#chan> PASSWORD <pw> | SET <#chan> MLOCK <+k key>
@@ -128,6 +128,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
 unittest {
     assert(isSensitiveServiceMessage(ServiceId.groupServ, "INFO !staff"));
     assert(isSensitiveServiceMessage(ServiceId.groupServ, "SET !staff EMAIL private@example.test"));
+    assert(sensitiveServiceLine("CS WHY #private alice", ServicesConfig.init));
     assert(!isSensitiveServiceMessage(ServiceId.groupServ, "HELP"));
     assert(isSensitiveServiceMessage(ServiceId.memoServ, "SENDGROUP !staff Unread team memo"));
     assert(isSensitiveServiceMessage(ServiceId.memoServ, "SENDOPS #staff Unread ops memo"));
