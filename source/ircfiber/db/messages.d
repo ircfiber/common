@@ -13,6 +13,7 @@ import vibe.data.json;
 import vibe.core.log;
 import ircfiber.db.mongo;
 import ircfiber.db.message_search : isSearchChannel, searchMetadata;
+import ircfiber.db.history_page : HistoryBoundary, HistoryRow, HistoryTierPage, historyRowId, sameHistoryEvent;
 import ircfiber.db.history_retention : HistoryRetentionRepository, HistoryRetentionState,
     HistoryPolicy;
 import ircfiber.db.history_suppression : HistorySuppressionRepository;
@@ -21,7 +22,7 @@ import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : normalizeChannelName, BncPlaybackCutoff,
     BncPlaybackConsumption, IrcCaseMapping, foldIrcCaseChar, ircCaseEquals;
 import ircfiber.storage.redis : RedisStorage;
-import ircfiber.storage.buffer : sanitizeUtf8;
+import ircfiber.storage.buffer : BufferManager, sanitizeUtf8;
 import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite, runNetworkMutation,
     NetworkMutationException;
 import ircfiber.network_write_gate : retainNetworkWriteUncertainty;
@@ -140,26 +141,6 @@ version (RoutingPolicyTest) {
             foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
         }
     }
-}
-
-/// Exact references follow Mongo's (t, eid, _id) order, never opaque msgid order.
-/// A non-exact zero timestamp is unbounded.
-struct HistoryBoundary {
-    long timestampMs;
-    long eid;
-    string storageId;
-    string msgid;
-    bool exact;
-    bool hasEid;
-}
-
-int compareHistoryBoundaries(const ref HistoryBoundary a, const ref HistoryBoundary b) {
-    if (a.timestampMs != b.timestampMs) return a.timestampMs < b.timestampMs ? -1 : 1;
-    if (!a.exact || !b.exact) return 0;
-    if (a.hasEid != b.hasEid) return a.hasEid ? 1 : -1;
-    if (a.hasEid && a.eid != b.eid) return a.eid < b.eid ? -1 : 1;
-    import std.string : cmp;
-    return cmp(a.storageId, b.storageId);
 }
 
 /// A BNC view over the archive; never a retention or read-marker policy.
@@ -562,8 +543,7 @@ final class MessageRepository {
             Json message, string payload, long timestampMs, long eid, string msgid,
             string ownerId, bool active) @trusted {
         auto jdoc = Json([
-            "_id": Json(serverId ~ ":" ~ networkId ~ ":" ~ channel ~ ":" ~
-                (eid > 0 ? to!string(eid) : (msgid.length > 0 ? msgid : to!string(timestampMs)))),
+            "_id": Json(historyRowId(serverId, networkId, channel, timestampMs, eid, msgid)),
             "serverId": Json(serverId),
             "networkId": Json(networkId),
             "channel": Json(channel),
@@ -1307,131 +1287,58 @@ final class MessageRepository {
         return readPayloads(filter, count, &historyView);
     }
 
-    /**
-     * Fetch older messages using an eid cursor (IRCCloud-style).
-     *
-     * The cursor is an eid. We look up the cursor in MongoDB by its
-     * eid to get its timestamp, then return up to `count` messages
-     * with timestamp strictly less than the cursor's timestamp.
-     *
-     * If the cursor eid is not found (legacy message without eid),
-     * `fallbackTs` is used instead.
-     *
-     * This is the primary pagination path — eid is always present
-     * for every new event, matching IRCCloud's architecture.
-     */
-    Json[] getBeforeEid(string serverId, string networkId, string channel,
-                        long beforeEid, long fallbackTs, int count, HistoryReadScope* view = null) @trusted {
+    /// Up to `limit` rows strictly past `edge`, nearest first, across every
+    /// engine that wrote this buffer. Rows the reader cannot show are marked
+    /// dropped, so a caller can still move its boundary past them.
+    HistoryTierPage readHistoryTier(string networkId, string channel, HistoryBoundary edge,
+            bool newer, size_t limit, HistoryReadScope* view = null) @trusted {
         auto historyView = resolveHistoryView(networkId, view);
         channel = normalizeChannel(channel);
-        if (count <= 0) count = 50;
-        if (count > 1000) count = 1000;
+        auto filter = historyView.filter(tierFilter(channel, edge, newer));
+        FindOptions options;
+        auto order = Bson.emptyObject;
+        foreach (key; ["t", "eid", "_id"]) order[key] = Bson(newer ? 1 : -1);
+        options.sort = order;
+        options.limit = cast(long) limit + 1;
+        // One round trip: the default first batch is 101 rows, and a batch no
+        // larger than the limit leaves a cursor open that must be killed.
+        options.batchSize = cast(int) limit + 2;
+        options.projection = Bson(["t": Bson(1), "eid": Bson(1), "msgid": Bson(1),
+            "channel": Bson(1), "payload": Bson(1)]);
 
-        long beforeTs = 0;
-        if (beforeEid > 0) {
-            Bson cursorFilter;
-            if (serverId.length > 0) {
-                cursorFilter = Bson([
-                    "serverId": Bson(serverId),
-                    "networkId": Bson(networkId),
-                    "channel": Bson(channel),
-                    "eid": Bson(beforeEid)
-                ]);
-            } else {
-                cursorFilter = Bson([
-                    "networkId": Bson(networkId),
-                    "channel": Bson(channel),
-                    "eid": Bson(beforeEid)
-                ]);
+        HistoryTierPage page;
+        page.rows.reserve(limit + 1);
+        foreach (doc; collection.find(filter, options)) {
+            auto row = HistoryRow(boundaryOfDocument(doc));
+            try row.dropped = !visiblePayload(doc, &historyView, row.payload)
+                || (channel != "_server" && BufferManager.isScrollbackNoiseRow(row.payload));
+            catch (Exception e) {
+                logWarn("Failed to parse stored message payload: %s", e.msg);
+                row.dropped = true;
             }
-            auto cursorDoc = collection.findOne(historyView.filter(cursorFilter));
-            if (!cursorDoc.isNull) {
-                beforeTs = readBsonTimestamp(cursorDoc["t"]);
-            }
+            page.rows ~= row;
         }
-
-        if (beforeTs == 0) {
-            beforeTs = fallbackTs;
+        if (page.rows.length > limit) {
+            page.more = true;
+            // Never end between copies of one event: the next page could not
+            // tell that the rest are copies.
+            size_t keep = limit;
+            while (keep && sameHistoryEvent(page.rows[keep - 1].at, page.rows[limit].at)) keep--;
+            page.rows = page.rows[0 .. keep ? keep : limit];
         }
-
-        if (beforeTs == 0) {
-            return [];
-        }
-
-        Bson filter;
-        if (serverId.length > 0) {
-            filter = Bson([
-                "serverId": Bson(serverId),
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "t": Bson(["$lt": Bson(beforeTs)])
-            ]);
-        } else {
-            filter = Bson([
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "t": Bson(["$lt": Bson(beforeTs)])
-            ]);
-        }
-        applyNoiseExclusion(filter, channel);
-        return readPayloads(filter, count, &historyView);
+        return page;
     }
 
-    Json[] getBeforeMsgid(string serverId, string networkId, string channel,
-                          string beforeMsgid, long fallbackTs, int count, HistoryReadScope* view = null) @trusted {
-        auto historyView = resolveHistoryView(networkId, view);
-        channel = normalizeChannel(channel);
-        if (count <= 0) count = 50;
-        if (count > 1000) count = 1000;
-        long beforeTs = 0;
-        Bson cursorFilter;
-        if (serverId.length > 0) {
-            cursorFilter = Bson([
-                "serverId": Bson(serverId),
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "msgid": Bson(beforeMsgid)
-            ]);
-        } else {
-            cursorFilter = Bson([
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "msgid": Bson(beforeMsgid)
-            ]);
-        }
-        auto cursorDoc = collection.findOne(historyView.filter(cursorFilter));
-        if (!cursorDoc.isNull) {
-            beforeTs = readBsonTimestamp(cursorDoc["t"]);
-        }
-
-        if (beforeTs == 0) {
-            // Cursor msgid not found in MongoDB — use the timestamp
-            // fallback from the frontend's `before` parameter.
-            beforeTs = fallbackTs;
-        }
-
-        if (beforeTs == 0) {
-            // No timestamp fallback either — return empty (no more history).
-            return [];
-        }
-
-        Bson filter;
-        if (serverId.length > 0) {
-            filter = Bson([
-                "serverId": Bson(serverId),
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "t": Bson(["$lt": Bson(beforeTs)])
-            ]);
-        } else {
-            filter = Bson([
-                "networkId": Bson(networkId),
-                "channel": Bson(channel),
-                "t": Bson(["$lt": Bson(beforeTs)])
-            ]);
-        }
+    /// Leaves the network to `HistoryReadScope.filter`. Repeating that equality
+    /// stops the planner from using the index order: it then reads and sorts
+    /// everything past the edge.
+    private static Bson tierFilter(string channel, HistoryBoundary edge, bool newer) {
+        auto filter = Bson(["channel": Bson(channel),
+            // The $or below gives no index range; this one starts the walk at the edge.
+            "t": Bson([newer ? "$gte" : "$lte": Bson(edge.timestampMs)]),
+            "$and": Bson([boundaryFilter(edge, newer)])]);
         applyNoiseExclusion(filter, channel);
-        return readPayloads(filter, count, &historyView);
+        return filter;
     }
 
     /// Exclusive bounds; selected rows are always returned in ascending storage order.
@@ -1455,10 +1362,11 @@ final class MessageRepository {
         } else if (after) {
             alternatives ~= Bson(["t": Bson(boundary.timestampMs), "eid": Bson(["$exists": Bson(true)])]);
         }
-        auto same = Bson(["t": Bson(boundary.timestampMs),
-            "eid": boundary.hasEid ? Bson(boundary.eid) : Bson(["$exists": Bson(false)]),
-            "_id": Bson([edgeOp: Bson(boundary.storageId)])]);
-        alternatives ~= same;
+        // Without a row id the edge is every row at its (t, eid).
+        if (boundary.storageId.length)
+            alternatives ~= Bson(["t": Bson(boundary.timestampMs),
+                "eid": boundary.hasEid ? Bson(boundary.eid) : Bson(["$exists": Bson(false)]),
+                "_id": Bson([edgeOp: Bson(boundary.storageId)])]);
         return Bson(["$or": Bson(alternatives)]);
     }
 
@@ -1514,7 +1422,18 @@ final class MessageRepository {
         Bson filter = serverId.length > 0
             ? Bson(["serverId": Bson(serverId), "networkId": Bson(networkId), "channel": Bson(channel), "msgid": Bson(msgid)])
             : Bson(["networkId": Bson(networkId), "channel": Bson(channel), "msgid": Bson(msgid)]);
-        filter = historyView.filter(filter);
+        return firstBoundary(historyView.filter(filter), boundary);
+    }
+
+    /// The same lookup by eid, across every engine that wrote this buffer.
+    bool boundaryOfEid(string networkId, string channel, long eid, out HistoryBoundary boundary,
+            HistoryReadScope* view = null) @trusted {
+        auto historyView = resolveHistoryView(networkId, view);
+        return firstBoundary(historyView.filter(Bson(["networkId": Bson(networkId),
+            "channel": Bson(normalizeChannel(channel)), "eid": Bson(eid)])), boundary);
+    }
+
+    private bool firstBoundary(Bson filter, out HistoryBoundary boundary) @trusted {
         FindOptions options;
         options.sort = indexKeys(["t", "eid", "_id"]);
         options.limit = 1;
@@ -1523,13 +1442,19 @@ final class MessageRepository {
         Bson doc = Bson(null);
         foreach (candidate; collection.find(filter, options)) { doc = candidate; break; }
         if (doc.isNull) return false;
+        boundary = boundaryOfDocument(doc);
+        return true;
+    }
+
+    private static HistoryBoundary boundaryOfDocument(Bson doc) {
+        HistoryBoundary boundary;
         boundary.timestampMs = readBsonTimestamp(doc["t"]);
         boundary.hasEid = doc["eid"].type == Bson.Type.long_ || doc["eid"].type == Bson.Type.int_;
         boundary.eid = readBsonTimestamp(doc["eid"]);
         boundary.storageId = doc["_id"].get!string;
-        boundary.msgid = msgid;
+        if (doc["msgid"].type == Bson.Type.string) boundary.msgid = doc["msgid"].get!string;
         boundary.exact = true;
-        return true;
+        return boundary;
     }
 
     /// Filter the actual latest retained chat row, not the latest within the interval.
