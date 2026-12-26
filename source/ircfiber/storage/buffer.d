@@ -10,7 +10,7 @@ import vibe.core.log;
 import vibe.data.json;
 import vibe.db.redis.redis;
 
-import ircfiber.models.irc_event : IRCRawEvent;
+import ircfiber.models.irc_event : IRCRawEvent, sharedLineTail;
 import ircfiber.models.network : normalizeChannelName;
 import ircfiber.storage.redis : RedisStorage;
 import ircfiber.db.history_visibility : HistoryReadScope, HistoryReadBatch, historyReadScope;
@@ -923,9 +923,25 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
      * identical rows that vanished on refresh — the scrollback had one.
      */
     bool appendIRCEvent(IRCRawEvent event, string serverId) @trusted {
+        if (!serverId.length) throw new Exception("Cannot append namespaced event without serverId");
+
+        auto params = event.getParams();
+        const msgid = event.getMsgid();
+        const tail = event.sharedLine() ? sharedLineTail!scrollbackBody(event, params, msgid)
+            : scrollbackBody(event, params, msgid).toString()[1 .. $];
+        // eid is set by the processor before the event reaches the buffer;
+        // it's required for scrollback ordering and stream resume.
+        const eid = event.eid > 0 ? `,"eid":` ~ event.eid.to!string : "";
+        const message = `{"network":` ~ Json(sanitizeUtf8(event.network)).toString()
+            ~ `,"i":` ~ Json(sanitizeUtf8(event.id)).toString() ~ eid ~ "," ~ tail;
+        const networkId = event.networkId.length > 0 ? event.networkId : event.network;
+        const channel = event.channel.length > 0 ? normalizeChannel(event.channel) : "_server";
+        return appendDeduplicatedEvent(KEY_PREFIX ~ serverId ~ ":" ~ networkId ~ ":" ~ channel,
+            serverId, networkId, channel, msgid, event, params, message);
+    }
+
+    private static Json scrollbackBody(const ref IRCRawEvent event, string[] params, string msgid) @trusted {
         auto msg = Json([
-            "network": Json(sanitizeUtf8(event.network)),
-            "i": Json(sanitizeUtf8(event.id)),
             "t": Json(event.timestampMs),
             "c": Json(sanitizeUtf8(event.command)),
             "n": Json(sanitizeUtf8(event.nick)),
@@ -935,13 +951,11 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         if (event.prefix.length) {
             msg["px"] = Json(sanitizeUtf8(event.prefix));
         }
-        auto params = event.getParams();
         if (params.length) {
             auto arr = Json.emptyArray;
             foreach (p; params) arr ~= Json(sanitizeUtf8(p));
             msg["p"] = arr;
         }
-        auto msgid = event.getTag("msgid");
         if (msgid.length) {
             msg["m"] = Json(sanitizeUtf8(msgid));
         }
@@ -977,21 +991,11 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         if (acct.length && acct != "*") msg["a"] = Json(sanitizeUtf8(acct));
         appendReplyReactionTags(msg, event);
 
-        // eid is set by the processor before the event reaches the buffer;
-        // it's required for scrollback ordering and stream resume.
-        if (event.eid > 0) msg["eid"] = Json(event.eid);
         // Phase tag classifies `_server` buffer events as connection
-        // lifecycle steps (queued, connecting, welcome, etc.). Without it
-        // the frontend can't render the server log timeline correctly.
+        // lifecycle steps (queued, connecting, welcome, etc.).
         auto phase = event.getTag("phase");
         if (phase.length) msg["phase"] = Json(phase);
-
-        const networkId = event.networkId.length > 0 ? event.networkId : event.network;
-        const channel = event.channel.length > 0 ? normalizeChannel(event.channel) : "_server";
-
-        if (!serverId.length) throw new Exception("Cannot append namespaced event without serverId");
-        return appendDeduplicatedEvent(KEY_PREFIX ~ serverId ~ ":" ~ networkId ~ ":" ~ channel,
-            serverId, networkId, channel, msgid, event, params, msg);
+        return msg;
     }
 
     /// Network-scoped dedup set key for a buffer. Channel is normalized
@@ -1260,7 +1264,7 @@ LUA", keys, [ownerRaw]);
     /// never poison a retry's authoritative "already accepted" verdict.
     private bool appendDeduplicatedEvent(string bufferKey, string serverId,
             string networkId, string channel, string msgid,
-            ref const IRCRawEvent event, string[] params, Json message,
+            ref const IRCRawEvent event, string[] params, string message,
             bool migrationAttempted = false) @trusted {
         const dedupKey = dedupSetKey(networkId, channel);
         const dedupPrevKey = dedupKey ~ DEDUP_PREV_SUFFIX;
@@ -1350,7 +1354,7 @@ lineageRefresh(KEYS[1], token)
 rotateDedup()
 return '1'
 LUA", [bufferKey, dedupKey, dedupPrevKey, legacyDedupKey],
-            [member, message.toString(), lastRow, rowTTL, dedupTTL, ownAlias, oppositeAlias,
+            [member, message, lastRow, rowTTL, dedupTTL, ownAlias, oppositeAlias,
              dedupRotateAt, DEDUP_MAX.to!string]);
         if (verdict.empty) throw new Exception("Missing atomic scrollback verdict");
         if (verdict.front == "migration_required") {
@@ -1611,7 +1615,7 @@ LUA", [scoped ~ oldBuf, scoped ~ newBuf, legacy ~ oldBuf, legacy ~ newBuf,
 
         // Legacy and namespaced paths share the same network-scoped dedup set.
         return appendDeduplicatedEvent(KEY_PREFIX ~ networkId ~ ":" ~ channel,
-            "", networkId, channel, msgid, event, params, msg);
+            "", networkId, channel, msgid, event, params, msg.toString());
     }
 }
 
