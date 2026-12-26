@@ -2,7 +2,7 @@
  * Network-scoped IRC services trust configuration.
  *
  * Each `NetworkConfig` carries a `ServicesConfig`: which services package
- * to expect (`auto` discovery, `anope`, or `disabled`), the services
+ * to expect (`auto` discovery, `anope`, `atheme`, or `disabled`), the services
  * pseudo-server the user approved, and per-service WHOIS pins (nick, ident,
  * host) for NickServ, ChanServ, BotServ, MemoServ, HostServ, OperServ and
  * Global. A service is trusted only when the server and that service's
@@ -35,15 +35,18 @@ enum ServicesProvider {
     auto_,
     /// Anope (2.0 / 2.1).
     anope,
+    /// Atheme (7.x).
+    atheme,
     /// Services integration switched off for this network.
     disabled
 }
 
-/// Wire name of a provider (`auto`, `anope`, `disabled`).
+/// Wire name of a provider (`auto`, `anope`, `atheme`, `disabled`).
 string providerName(ServicesProvider p) @safe pure nothrow @nogc {
     final switch (p) {
         case ServicesProvider.auto_:    return "auto";
         case ServicesProvider.anope:    return "anope";
+        case ServicesProvider.atheme:   return "atheme";
         case ServicesProvider.disabled: return "disabled";
     }
 }
@@ -53,6 +56,7 @@ bool parseProvider(string s, out ServicesProvider p) @safe pure nothrow @nogc {
     switch (s) {
         case "auto":     p = ServicesProvider.auto_;    return true;
         case "anope":    p = ServicesProvider.anope;    return true;
+        case "atheme":   p = ServicesProvider.atheme;   return true;
         case "disabled": p = ServicesProvider.disabled; return true;
         default:         return false;
     }
@@ -233,7 +237,7 @@ ServicesConfig servicesConfigToStore(const ServicesConfig prior, const(ServicesC
 /// Returns null on success, else a reason safe to show the client (no input
 /// is echoed). `cfg` is only assigned on success.
 ///
-/// Shape: `{ "provider": "auto"|"anope"|"disabled", "server"?: string,
+/// Shape: `{ "provider": "auto"|"anope"|"atheme"|"disabled", "server"?: string,
 /// "pins"?: { <service>: { "nick": string, "ident"?: string, "host"?: string } } }`.
 /// Unknown fields or services, non-string values, invalid identifiers,
 /// ident/host pinned without the other, prefixes pinned without a server,
@@ -246,7 +250,7 @@ string parseServicesConfig(Json j, out ServicesConfig cfg) {
         switch (key) {
             case "provider":
                 if (value.type != Json.Type.string || !parseProvider(value.get!string, parsed.provider))
-                    return "services.provider must be one of auto, anope, disabled";
+                    return "services.provider must be one of auto, anope, atheme, disabled";
                 haveProvider = true;
                 break;
             case "server": {
@@ -447,7 +451,7 @@ unittest {
     assert(parseServicesConfig(parseJsonString(`{"provider":"auto"}`), cfg) is null && cfg.isDefault);
     assert(rejects(`[]`));
     assert(rejects(`{}`));                                         // provider required
-    assert(rejects(`{"provider":"atheme"}`));
+    assert(rejects(`{"provider":"epona"}`));
     assert(rejects(`{"provider":true}`));
     assert(rejects(`{"provider":"auto","managed":true}`));         // cannot declare managed
     assert(rejects(`{"provider":"auto","password":"x"}`));
