@@ -15,7 +15,7 @@ enum ServiceAction {
     channelInfo, channelRegister, channelAccessList, channelAccessSet, channelAccessRemove,
     channelTopicSet, channelTopicLock, channelKeepTopic, channelModeLockList, channelModeLockChange,
     channelAkickList, channelAkickAdd, channelAkickRemove,
-    botList, botInfo, botAssign, botUnassign, botGreet, botFantasy,
+    botList, botInfo, botAssign, botUnassign, botAdd, botRemove, botMain, botGreet, botFantasy,
     relayStatus, relayPair, relayApprove, relayDirection, relayPause, relayResume, relayDisconnect,
     accountInfo, accountIdentify, accountRegister, accountConfirm, accountGroups, accountGroup,
     accountRecover, accountPrivacy,
@@ -25,7 +25,13 @@ enum ServiceAction {
     memoList, memoRead, memoSend, memoDelete,
     memoIgnoreList, memoIgnoreAdd, memoIgnoreRemove, memoSettings, memoLimitSet,
     operStats, akillList, akillView, akillAdd, akillRemove,
-    hostWaiting, hostActivate, hostReject, globalQueue, globalSend
+    hostWaiting, hostActivate, hostReject, globalQueue, globalSend,
+    channelOptionList, channelOptionSet,
+    channelEntryMessageList, channelEntryMessageAdd, channelEntryMessageRemove,
+    channelSync, channelClone, channelUp, channelDown, channelSeen,
+    channelInvite, channelUnbanSelf, channelJoinWithKey,
+    botSay, botAct, memoCheck, memoCancel, channelClonePreview, channelJoinAssist,
+    channelModerationReview, channelModerationApply, channelModerationList, channelModerationRemove
 }
 
 enum ServiceStatus { confirmed, rejected, unconfirmed, unavailable, stale }
@@ -40,9 +46,47 @@ enum AccountSetOption { display, protect, autoop, keepmodes, unlisted, greet, la
 /// Which way a relay copies messages. `in` is a D keyword, so the browser's
 /// `in` is converted by `relayDirectionFrom`/`relayDirectionName`.
 enum RelayDirection { in_, both }
+enum ChannelOption { restricted, secureOps, peace, persist, privateChannel, signKick }
+enum ChannelOptionValue { on, off, level }
+/// Anope's omitted scope or ALL replaces the channel. Neither is a wire option.
+enum ChannelCloneScope { access, akick, levels }
+enum ModerationOperation { ban, mute, kick, rank, unban }
+/// `mask` is the explicit list text of a native client, never a guess from a nick.
+enum ModerationSubject { account, host, mask }
+enum ModerationRank { v, h, o, none }
+/// Timed bans and mutes, in seconds. 0 is the explicit Always.
+enum uint MODERATION_MIN_DURATION = 60;
+enum uint MODERATION_MAX_DURATION = 2_592_000;
 
 struct EmptyParams {}
 struct ChannelParams { string channel; }
+struct ChannelTargetParams { string channel; string targetNick; }
+struct ChannelTextParams { string channel; string text; }
+struct ChannelEntryMessageRemoveParams { string channel; uint number; }
+struct ChannelOptionParams { string channel; ChannelOption option; ChannelOptionValue value; }
+struct ChannelCloneParams { string channel; string targetChannel; ChannelCloneScope section; }
+struct ModerationReviewParams {
+    string channel;
+    ModerationOperation operation;
+    string targetNick;
+    string mask;
+}
+struct ModerationMaskParams {
+    string channel;
+    ModerationOperation operation;
+    string targetNick;
+    ModerationSubject subject;
+    /// The reviewed list text; the engine computes it again.
+    string mask;
+    uint durationSec;
+    string reason;
+    /// Always is a native auto-kick, which also removes a matching member now.
+    bool kick;
+}
+struct ModerationKickParams { string channel; ModerationOperation operation; string targetNick; string reason; }
+struct ModerationRankParams { string channel; ModerationOperation operation; string targetNick; ModerationRank rank; }
+struct ModerationListParams { string channel; string mask; }
+struct ModerationRemoveParams { string channel; string mask; string setBy; uint setAt; }
 struct AccountParams { string account; string targetNick; }
 struct ChannelRegisterParams { string channel; string description; }
 struct AccessParams { string channel; string account; string targetNick; AccessProvider provider; string value; }
@@ -63,6 +107,8 @@ struct PrivacyParams { PrivacyField field; bool enabled; }
 struct AccountSetParams { AccountSetOption option; string value; }
 struct EmailCodeParams { string code; }
 struct NickParams { string nick; }
+/// Atheme 7.2 asks for the password before it drops an account; other services never do.
+struct DropParams { string nick; string password; }
 struct FingerprintParams { string fingerprint; }
 struct AjoinAddParams { string channels; string key; }
 struct AjoinDelParams { string channel; }
@@ -257,6 +303,16 @@ struct ServicesKeys {
     static string reply(string owner, string network, string request) {
         return scoped("reply", owner, network, request);
     }
+    /// The gateway's durable intent for one timed ban, written before dispatch.
+    static string moderationIntent(string requestId) {
+        requireUUID(requestId);
+        return "irc:chanbans:v2:job:" ~ requestId;
+    }
+    /// The exact list row the engine observed for that intent.
+    static string moderationEvidence(string requestId) {
+        requireUUID(requestId);
+        return "irc:chanbans:v2:observed:" ~ requestId;
+    }
     private static string scoped(string kind, string owner, string network, string request) {
         requireUUID(owner); requireUUID(network); requireUUID(request);
         return "irc:services:" ~ kind ~ ":" ~ owner ~ ":" ~ network ~ ":" ~ request;
@@ -272,9 +328,21 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.channelTopicLock: case ServiceAction.channelKeepTopic:
         case ServiceAction.channelModeLockList: case ServiceAction.channelModeLockChange:
         case ServiceAction.channelAkickList: case ServiceAction.channelAkickAdd:
-        case ServiceAction.channelAkickRemove: return ServiceId.chanServ;
+        case ServiceAction.channelAkickRemove:
+        case ServiceAction.channelOptionList: case ServiceAction.channelOptionSet:
+        case ServiceAction.channelEntryMessageList: case ServiceAction.channelEntryMessageAdd:
+        case ServiceAction.channelEntryMessageRemove:
+        case ServiceAction.channelSync: case ServiceAction.channelClone: case ServiceAction.channelClonePreview:
+        case ServiceAction.channelUp: case ServiceAction.channelDown: case ServiceAction.channelSeen:
+        case ServiceAction.channelInvite: case ServiceAction.channelUnbanSelf:
+        case ServiceAction.channelJoinAssist: case ServiceAction.channelJoinWithKey:
+        case ServiceAction.channelModerationReview: case ServiceAction.channelModerationApply:
+        case ServiceAction.channelModerationList: case ServiceAction.channelModerationRemove:
+            return ServiceId.chanServ;
         case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.botAssign:
-        case ServiceAction.botUnassign: case ServiceAction.botGreet: case ServiceAction.botFantasy:
+        case ServiceAction.botUnassign: case ServiceAction.botAdd: case ServiceAction.botRemove:
+        case ServiceAction.botMain: case ServiceAction.botGreet: case ServiceAction.botFantasy:
+        case ServiceAction.botSay: case ServiceAction.botAct:
         case ServiceAction.relayStatus: case ServiceAction.relayPair: case ServiceAction.relayApprove:
         case ServiceAction.relayDirection: case ServiceAction.relayPause: case ServiceAction.relayResume:
         case ServiceAction.relayDisconnect:
@@ -293,7 +361,8 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.memoList: case ServiceAction.memoRead: case ServiceAction.memoSend:
         case ServiceAction.memoDelete: case ServiceAction.memoIgnoreList: case ServiceAction.memoIgnoreAdd:
         case ServiceAction.memoIgnoreRemove: case ServiceAction.memoSettings:
-        case ServiceAction.memoLimitSet: return ServiceId.memoServ;
+        case ServiceAction.memoLimitSet: case ServiceAction.memoCheck: case ServiceAction.memoCancel:
+            return ServiceId.memoServ;
         case ServiceAction.operStats: case ServiceAction.akillList: case ServiceAction.akillView:
         case ServiceAction.akillAdd: case ServiceAction.akillRemove: return ServiceId.operServ;
         case ServiceAction.globalQueue: case ServiceAction.globalSend: return ServiceId.global;
@@ -304,6 +373,10 @@ bool isMutation(ServiceAction action) pure nothrow {
     switch (action) {
         case ServiceAction.discover: case ServiceAction.channelInfo: case ServiceAction.channelAccessList:
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
+        case ServiceAction.channelOptionList: case ServiceAction.channelEntryMessageList:
+        case ServiceAction.channelSeen: case ServiceAction.memoCheck: case ServiceAction.channelClonePreview:
+        case ServiceAction.channelJoinAssist:
+        case ServiceAction.channelModerationReview: case ServiceAction.channelModerationList:
         case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.relayStatus:
         case ServiceAction.accountInfo:
         case ServiceAction.accountGroups: case ServiceAction.hostInfo: case ServiceAction.memoList:
@@ -315,7 +388,19 @@ bool isMutation(ServiceAction action) pure nothrow {
     }
 }
 
+/// Only the gateway's moderation route and expiry scheduler may submit these:
+/// they own the durable intent a browser request would skip.
+bool isChannelModeration(ServiceAction action) @safe pure nothrow @nogc {
+    switch (action) {
+        case ServiceAction.channelModerationReview: case ServiceAction.channelModerationApply:
+        case ServiceAction.channelModerationList: case ServiceAction.channelModerationRemove: return true;
+        default: return false;
+    }
+}
+
 bool permitsUnauthenticated(ServiceAction action) pure nothrow {
+    // Channel status belongs to the live connection, signed in or not.
+    if (isChannelModeration(action)) return true;
     switch (action) {
         case ServiceAction.discover: case ServiceAction.channelInfo: case ServiceAction.accountInfo:
         case ServiceAction.accountIdentify: case ServiceAction.accountRegister: case ServiceAction.accountConfirm:
@@ -335,7 +420,7 @@ bool isAuthentication(ServiceAction action) pure nothrow {
         || action == ServiceAction.accountDrop;
 }
 
-/// Anope tokenizes command parameters; reject text it would silently normalize.
+/// Services split a command at spaces; reject text they would silently normalize.
 bool canonicalServicesSpacing(string text) @safe pure nothrow @nogc {
     if (!text.length) return true;
     if (text[0] == ' ' || text[$ - 1] == ' ') return false;
@@ -347,7 +432,8 @@ bool canonicalServicesSpacing(string text) @safe pure nothrow @nogc {
 string servicesNativeParamRejection(const ref ServicesRequest request) {
     string key;
     if (request.action == ServiceAction.channelTopicSet) key = "topic";
-    else if (request.action == ServiceAction.globalSend) key = "text";
+    else if (request.action == ServiceAction.globalSend || request.action == ServiceAction.channelEntryMessageAdd
+            || request.action == ServiceAction.botSay || request.action == ServiceAction.botAct) key = "text";
     else if (request.action == ServiceAction.accountSet && request.params["option"].get!string == "greet")
         key = "value";
     else return "";
@@ -368,6 +454,9 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.memoList: return decode!MemoListParams(j, ["channel"]);
         case ServiceAction.channelInfo: case ServiceAction.channelAccessList:
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
+        case ServiceAction.channelOptionList: case ServiceAction.channelEntryMessageList:
+        case ServiceAction.channelSync: case ServiceAction.channelUp: case ServiceAction.channelDown:
+        case ServiceAction.channelUnbanSelf: case ServiceAction.channelJoinWithKey: case ServiceAction.channelJoinAssist:
         case ServiceAction.botInfo: case ServiceAction.botUnassign:
         case ServiceAction.relayStatus: case ServiceAction.relayApprove: case ServiceAction.relayPause:
         case ServiceAction.relayResume: case ServiceAction.relayDisconnect: return decode!ChannelParams(j);
@@ -398,13 +487,53 @@ Json validateParams(ServiceAction action, Json j) {
                 && ["SOP", "AOP", "HOP", "VOP"].canFind(value), "Invalid access removal");
             return result;
         }
+        case ServiceAction.channelModerationReview: return moderationReviewParams(j);
+        case ServiceAction.channelModerationApply: return moderationApplyParams(j);
+        case ServiceAction.channelModerationList: {
+            auto result = decode!ModerationListParams(j, ["mask"]);
+            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
+            return result;
+        }
+        case ServiceAction.channelModerationRemove: {
+            auto result = decode!ModerationRemoveParams(j);
+            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
+            token(result["setBy"].get!string);
+            enforce(result["setAt"].get!uint > 0, "Invalid ban time");
+            return result;
+        }
         case ServiceAction.channelTopicSet: return decode!TopicParams(j, ["topic"]);
+        case ServiceAction.channelOptionSet: {
+            auto result = decode!ChannelOptionParams(j);
+            enforce(result["value"].get!string != "level" || result["option"].get!string == "signKick",
+                "Only SIGNKICK supports the LEVEL value");
+            return result;
+        }
+        case ServiceAction.channelSeen: return decode!ChannelTargetParams(j);
+        case ServiceAction.channelInvite: return decode!ChannelTargetParams(j, ["targetNick"]);
+        case ServiceAction.channelEntryMessageAdd: case ServiceAction.botSay: case ServiceAction.botAct: {
+            auto result = decode!ChannelTextParams(j);
+            auto text = result["text"].get!string;
+            enforce(text.length <= 300 && !containsControl(text), "Invalid service text");
+            return result;
+        }
+        case ServiceAction.channelEntryMessageRemove: {
+            auto result = decode!ChannelEntryMessageRemoveParams(j);
+            enforce(result["number"].get!uint > 0, "Invalid entry message number");
+            return result;
+        }
+        case ServiceAction.channelClonePreview: case ServiceAction.channelClone: {
+            auto result = decode!ChannelCloneParams(j);
+            enforce(result["channel"].get!string != result["targetChannel"].get!string,
+                "Select a different channel to copy to");
+            return result;
+        }
         case ServiceAction.channelTopicLock: case ServiceAction.channelKeepTopic:
         case ServiceAction.botGreet: case ServiceAction.botFantasy: return decode!ChannelToggleParams(j);
         case ServiceAction.channelModeLockChange: return decode!ModeLockParams(j, ["modes"]);
         case ServiceAction.channelAkickAdd: return decode!AkickAddParams(j);
         case ServiceAction.channelAkickRemove: return decode!AkickRemoveParams(j);
-        case ServiceAction.botAssign: return decode!BotAssignParams(j);
+        case ServiceAction.botAssign: case ServiceAction.botAdd: case ServiceAction.botRemove:
+        case ServiceAction.botMain: return decode!BotAssignParams(j);
         case ServiceAction.relayPair: case ServiceAction.relayDirection: return decode!RelayDirectionParams(j);
         case ServiceAction.accountIdentify: return decode!IdentifyParams(j);
         case ServiceAction.accountRegister: return decode!RegisterParams(j, ["email", "account"]);
@@ -418,7 +547,8 @@ Json validateParams(ServiceAction action, Json j) {
             return result;
         }
         case ServiceAction.accountConfirmEmail: return decode!EmailCodeParams(j);
-        case ServiceAction.accountUngroup: case ServiceAction.accountDrop: return decode!NickParams(j);
+        case ServiceAction.accountUngroup: return decode!NickParams(j);
+        case ServiceAction.accountDrop: return decode!DropParams(j, ["password"]);
         case ServiceAction.accountCertDel: {
             auto result = decode!FingerprintParams(j);
             enforce(isFingerprintText(result["fingerprint"].get!string), "Invalid certificate fingerprint");
@@ -442,6 +572,8 @@ Json validateParams(ServiceAction action, Json j) {
             return result;
         }
         case ServiceAction.memoSend: return decode!MemoSendParams(j, ["targetNick"]);
+        case ServiceAction.memoCheck: case ServiceAction.memoCancel:
+            return decode!AccountParams(j, ["targetNick"]);
         case ServiceAction.memoDelete: {
             if (j["all"].type != Json.Type.undefined) {
                 auto everything = decode!MemoDeleteAllParams(j, ["channel"]);
@@ -473,6 +605,70 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.hostReject: return decode!HostRejectParams(j, ["reason"]);
         case ServiceAction.globalSend: return decode!GlobalSendParams(j);
     }
+}
+
+private Json moderationReviewParams(Json j) {
+    auto result = decode!ModerationReviewParams(j, ["targetNick", "mask"]);
+    const operation = result["operation"].get!string.to!ModerationOperation;
+    const mask = result["mask"].get!string;
+    enforce((result["targetNick"].get!string.length > 0) != (mask.length > 0),
+        "Moderation requires exactly one nickname or mask");
+    if (mask.length) {
+        enforce(mask.length <= 256, "Invalid ban mask");
+        if (operation == ModerationOperation.ban) userHostMask(mask);
+        else enforce(operation == ModerationOperation.unban, "This moderation requires a live nickname");
+    }
+    return result;
+}
+
+private Json moderationApplyParams(Json j) {
+    final switch (requiredString(j, "operation").to!ModerationOperation) {
+        case ModerationOperation.ban:
+        case ModerationOperation.mute: {
+            auto result = decode!ModerationMaskParams(j, ["targetNick", "mask", "reason", "kick"]);
+            const mute = result["operation"].get!string == "mute";
+            const explicitMask = result["subject"].get!string == "mask";
+            const mask = result["mask"].get!string;
+            const duration = result["durationSec"].get!uint;
+            enforce(mask.length <= 256, "Invalid ban mask");
+            enforce(explicitMask != (result["targetNick"].get!string.length > 0),
+                "Moderation requires exactly one nickname or mask");
+            if (explicitMask) {
+                enforce(!mute, "This moderation requires a live nickname");
+                userHostMask(mask);
+            }
+            enforce(duration == 0 ? !mute
+                : duration >= MODERATION_MIN_DURATION && duration <= MODERATION_MAX_DURATION,
+                "Invalid moderation duration");
+            moderationReason(result["reason"].get!string);
+            const autoKick = !duration && !explicitMask;
+            enforce(result["kick"].get!bool == autoKick, "A permanent auto-kick must accept its kick");
+            // A plain +b has nowhere to show one.
+            enforce(!result["reason"].get!string.length || autoKick,
+                "Only a kick or permanent auto-kick has a reason");
+            return result;
+        }
+        case ModerationOperation.kick: {
+            auto result = decode!ModerationKickParams(j, ["reason"]);
+            moderationReason(result["reason"].get!string);
+            return result;
+        }
+        case ModerationOperation.rank: return decode!ModerationRankParams(j);
+        case ModerationOperation.unban: throw new Exception("Remove one listed ban entry instead");
+    }
+}
+
+private void moderationReason(string reason) {
+    enforce(reason.length <= 300 && !containsControl(reason), "Invalid moderation reason");
+}
+
+/// `nick!user@host`, wildcards allowed; never an extban.
+private void userHostMask(string mask) {
+    import std.string : indexOf;
+    const bang = mask.indexOf('!');
+    const at = mask.indexOf('@');
+    enforce(bang > 0 && at > bang + 1 && at + 1 < mask.length && mask[0 .. bang].indexOf(':') < 0,
+        "Invalid ban mask");
 }
 
 RelayDirection relayDirectionFrom(string wire) {
@@ -554,7 +750,7 @@ private Json decode(T)(Json j, string[] optional = []) {
             validate(text);
             enforce(!containsLineTerminator(text) && text.length <= 8192, "Invalid service parameter");
             enforce(text.length || optional.canFind(field), "Missing service parameter");
-            static if (field == "channel") {
+            static if (field == "channel" || field == "targetChannel") {
                 if (text.length || !optional.canFind(field)) channelIdentifier(text);
             }
             else static if (field == "account") accountIdentifier(text, optional.canFind(field));
@@ -570,8 +766,9 @@ private Json decode(T)(Json j, string[] optional = []) {
                 if (text.length || !optional.canFind(field)) token(text);
             result[field] = Json(text);
         } else static if (is(F == bool)) {
-            enforce(value.type == Json.Type.bool_, "Invalid service boolean");
-            result[field] = value;
+            enforce(value.type == Json.Type.bool_ || optional.canFind(field)
+                && value.type == Json.Type.undefined, "Invalid service boolean");
+            result[field] = Json(value.type == Json.Type.bool_ && value.get!bool);
         } else static if (is(F == uint)) {
             enforce(value.type == Json.Type.int_ && value.get!long >= 0
                 && value.get!long <= uint.max, "Invalid service number");
@@ -649,6 +846,100 @@ private string requiredString(Json j, string key) {
 private string optionalString(Json j, string key) {
     if (j[key].type == Json.Type.undefined) return "";
     return requiredString(j, key);
+}
+
+@("channel menu wire requests cannot send arbitrary settings, clone everything or pass a key") unittest {
+    import std.exception : assertThrown;
+    auto options = Json(["channel": Json("#fiber"), "option": Json("signKick"), "value": Json("level")]);
+    assert(validateParams(ServiceAction.channelOptionSet, options)["value"].get!string == "level");
+    options["option"] = Json("persist");
+    assertThrown(validateParams(ServiceAction.channelOptionSet, options));
+    options["option"] = Json("password");
+    options["value"] = Json("on");
+    assertThrown(validateParams(ServiceAction.channelOptionSet, options));
+
+    auto copy = Json(["channel": Json("#source"), "targetChannel": Json("#target"), "section": Json("access")]);
+    assert(validateParams(ServiceAction.channelClone, copy)["targetChannel"].get!string == "#target");
+    assert(!isMutation(ServiceAction.channelClonePreview) && isMutation(ServiceAction.channelClone));
+    foreach (section; ["all", "", "access akick"]) {
+        copy["section"] = Json(section);
+        assertThrown(validateParams(ServiceAction.channelClone, copy));
+        assertThrown(validateParams(ServiceAction.channelClonePreview, copy));
+    }
+    copy["section"] = Json("access");
+    copy["targetChannel"] = Json("#source");
+    assertThrown(validateParams(ServiceAction.channelClone, copy));
+    copy["targetChannel"] = Json("#target,#other");
+    assertThrown(validateParams(ServiceAction.channelClone, copy));
+
+    assertThrown(validateParams(ServiceAction.channelJoinWithKey,
+        Json(["channel": Json("#fiber"), "key": Json("not-browser-input")])));
+    assertThrown(validateParams(ServiceAction.channelUnbanSelf,
+        Json(["channel": Json("#fiber"), "targetNick": Json("someone-else")])));
+    assertThrown(validateParams(ServiceAction.channelEntryMessageRemove,
+        Json(["channel": Json("#fiber"), "number": Json(0)])));
+    assertThrown(validateParams(ServiceAction.botAct,
+        Json(["channel": Json("#fiber"), "text": Json("\x01ACTION raw\x01")])));
+    assertThrown(validateParams(ServiceAction.memoCancel, Json(["account": Json("#fiber")])));
+
+    assert(!isMutation(ServiceAction.memoCheck) && isMutation(ServiceAction.memoCancel));
+    assert(!isMutation(ServiceAction.channelEntryMessageList) && !isMutation(ServiceAction.channelJoinAssist)
+        && isMutation(ServiceAction.channelJoinWithKey));
+    assert(isMutation(ServiceAction.channelInvite) && !permitsUnauthenticated(ServiceAction.channelInvite));
+}
+
+@("moderation needs an explicit subject and duration and never broadens a nickname") unittest {
+    import std.exception : assertNotThrown, assertThrown;
+    import std.uuid : randomUUID;
+    Json parse(string text) { return parseJsonString(text); }
+    void refused(ServiceAction action, string text) { assertThrown(validateParams(action, parse(text)), text); }
+    void accepted(ServiceAction action, string text) { assertNotThrown(validateParams(action, parse(text)), text); }
+
+    alias review = ServiceAction.channelModerationReview;
+    accepted(review, `{"channel":"#c","operation":"mute","targetNick":"bob"}`);
+    accepted(review, `{"channel":"#c","operation":"ban","mask":"*!*@bad.example"}`);
+    accepted(review, `{"channel":"#c","operation":"unban","mask":"mute:account:bob"}`);
+    foreach (text; [`{"channel":"#c","operation":"ban"}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","mask":"*!*@x"}`,
+            `{"channel":"#c","operation":"ban","mask":"account:bob"}`,
+            `{"channel":"#c","operation":"ban","mask":"mute:*!*@x"}`,
+            `{"channel":"#c","operation":"kick","mask":"*!*@x"}`,
+            `{"channel":"#c","operation":"ban","targetNick":"*!*@x"}`]) refused(review, text);
+
+    alias apply = ServiceAction.channelModerationApply;
+    accepted(apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":86400}`);
+    accepted(apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":0,"reason":"spam","kick":true}`);
+    accepted(apply, `{"channel":"#c","operation":"ban","subject":"mask","mask":"*!*@x","durationSec":0}`);
+    accepted(apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
+    accepted(apply, `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"none"}`);
+    foreach (text; [
+            // Neither a missing duration nor subject may fall back to a default.
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account"}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","durationSec":86400}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":59}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":0}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":60,"kick":true}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":2592001}`,
+            `{"channel":"#c","operation":"mute","targetNick":"bob","subject":"account","durationSec":0}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"mask","mask":"*!*@x","durationSec":60}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":60,"reason":"unseen"}`,
+            `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"q"}`,
+            `{"channel":"#c","operation":"unban","targetNick":"bob"}`,
+            `{"channel":"#c","operation":"kick","targetNick":"bob","durationSec":60}`]) refused(apply, text);
+
+    alias remove = ServiceAction.channelModerationRemove;
+    accepted(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ!s@s","setAt":1700000000}`);
+    refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ"}`);
+    refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ","setAt":0}`);
+
+    assert(isMutation(apply) && isMutation(remove) && !isMutation(review)
+        && !isMutation(ServiceAction.channelModerationList));
+    assert(isChannelModeration(remove) && !isChannelModeration(ServiceAction.channelAkickAdd));
+    // A signed-out operator still has live channel status.
+    auto wire = Json(["requestId": Json(randomUUID().toString), "action": Json("channelModerationApply"),
+        "params": parse(`{"channel":"#c","operation":"kick","targetNick":"bob"}`),
+        "expectedConnectionEpoch": Json(randomUUID().toString), "expectedActorAccount": Json("")]);
+    assert(ServicesRequest.fromJson(ServicesRequest.fromJson(wire).toJson()).action == apply);
 }
 
 @("services reject injected fields and control bytes before dispatch") unittest {
