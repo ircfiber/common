@@ -62,7 +62,7 @@ bool parseProvider(string s, out ServicesProvider p) @safe pure nothrow @nogc {
     }
 }
 
-/// The seven services the UI integrates.
+/// Integrated service identities. GroupServ is optional and Atheme-specific.
 enum ServiceId {
     /// NickServ
     nickServ,
@@ -77,7 +77,9 @@ enum ServiceId {
     /// OperServ
     operServ,
     /// Global
-    global
+    global,
+    /// GroupServ (not part of the managed Anope network)
+    groupServ
 }
 
 /// Number of `ServiceId` members.
@@ -85,15 +87,15 @@ enum size_t SERVICE_COUNT = ServiceId.max + 1;
 
 /// Wire keys of `ServicesConfig.pins`, indexed by `ServiceId`.
 immutable string[SERVICE_COUNT] SERVICE_KEYS = [
-    "nickserv", "chanserv", "botserv", "memoserv", "hostserv", "operserv", "global"
+    "nickserv", "chanserv", "botserv", "memoserv", "hostserv", "operserv", "global", "groupserv"
 ];
 
 /// Conventional pseudoclient nicks, indexed by `ServiceId`.
 immutable string[SERVICE_COUNT] SERVICE_DEFAULT_NICKS = [
-    "NickServ", "ChanServ", "BotServ", "MemoServ", "HostServ", "OperServ", "Global"
+    "NickServ", "ChanServ", "BotServ", "MemoServ", "HostServ", "OperServ", "Global", "GroupServ"
 ];
 
-/// Parses a `pins` key; false for anything that is not one of the seven.
+/// Parses a known `pins` key.
 bool parseServiceId(string key, out ServiceId id) @safe pure nothrow @nogc {
     foreach (i, k; SERVICE_KEYS) {
         if (k == key) {
@@ -194,7 +196,15 @@ struct ServicesConfig {
 bool isServiceTrusted(const ref ServicesConfig cfg, ServiceId id) @safe pure nothrow @nogc {
     return cfg.provider != ServicesProvider.disabled
         && cfg.server.length != 0
+        && isServiceInScope(cfg, id)
         && cfg.pins[id].isComplete;
+}
+
+/// Preserve the seven-service Anope discovery. GroupServ becomes relevant
+/// when Atheme is selected or the user has entered an explicit external pin.
+bool isServiceInScope(const ref ServicesConfig cfg, ServiceId id) @safe pure nothrow @nogc {
+    return id != ServiceId.groupServ || cfg.provider == ServicesProvider.atheme
+        || (cfg.provider == ServicesProvider.auto_ && !cfg.pins[id].isEmpty);
 }
 
 /// The managed network's services, derived from the deployment (never from
@@ -204,7 +214,8 @@ ServicesConfig managedServicesConfig(string server = MANAGED_SERVICES_SERVER) @s
     cfg.provider = ServicesProvider.anope;
     cfg.server = server;
     foreach (i, nick; SERVICE_DEFAULT_NICKS)
-        cfg.pins[i] = ServicePin(nick, MANAGED_SERVICES_IDENT, server);
+        if (isServiceInScope(cfg, cast(ServiceId) i))
+            cfg.pins[i] = ServicePin(nick, MANAGED_SERVICES_IDENT, server);
     return cfg;
 }
 
@@ -502,7 +513,9 @@ unittest {
     auto managed = effectiveServicesConfig(stored, true);
     assert(managed == managedServicesConfig());
     assert(managed.server == MANAGED_SERVICES_SERVER);
-    foreach (i; 0 .. SERVICE_COUNT) {
+    assert(managed.pins[ServiceId.groupServ].isEmpty);
+    assert(!isServiceInScope(managed, ServiceId.groupServ) && !isServiceTrusted(managed, ServiceId.groupServ));
+    foreach (i; 0 .. cast(size_t) ServiceId.groupServ) {
         assert(managed.pins[i].nick == SERVICE_DEFAULT_NICKS[i]);
         assert(managed.pins[i].ident == MANAGED_SERVICES_IDENT);
         assert(managed.pins[i].host == MANAGED_SERVICES_SERVER);
@@ -514,6 +527,21 @@ unittest {
     assert(parseManagedServicesServer("") == DEFAULT_MANAGED_SERVICES_SERVER);
     assert(parseManagedServicesServer(" services.local.test ") == "services.local.test");
     assert(parseManagedServicesServer("bad name") == DEFAULT_MANAGED_SERVICES_SERVER);
+}
+
+@("services config: Atheme GroupServ still needs an explicit pin")
+unittest {
+    ServicesConfig cfg;
+    cfg.provider = ServicesProvider.atheme;
+    cfg.server = "svc.example";
+    assert(isServiceInScope(cfg, ServiceId.groupServ));
+    assert(!isServiceTrusted(cfg, ServiceId.groupServ));
+    cfg.pins[ServiceId.groupServ] = ServicePin("Groups", "groups", "services.example");
+    ServicesConfig restored;
+    assert(parseServicesConfig(cfg.toJson(), restored) is null);
+    assert(isServiceTrusted(restored, ServiceId.groupServ));
+    restored.provider = ServicesProvider.anope;
+    assert(!isServiceTrusted(restored, ServiceId.groupServ));
 }
 
 @("services config: create/update store decision")
