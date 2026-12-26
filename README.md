@@ -83,4 +83,6 @@ dub test
 
 ## License
 
-MIT
+You can read, run and change this library under the [PolyForm Shield License 1.0.0](LICENSE.md). The license doesn't allow using it in a product that competes with IRC Fiber. To ask about anything else, [contact support](https://ircfiber.com/support).
+
+Third-party code keeps its own license, including the patched vibe.d packages in `patches/`.
