@@ -740,6 +740,9 @@ struct UserPreferences {
     /// Account UI language: "" follows the browser/device, else a SUPPORTED_LANGUAGES code.
     /// Account-wide (web and every iOS install); not part of DeviceProfile.
     string language = "";
+    /// Whether pointing at the web's sidebar icons shows their names. Account-wide
+    /// (every browser); not part of DeviceProfile.
+    bool showSidebarTooltips = true;
     /// Each client install's own settings (iOS app installs and web browsers), keyed by its
     /// lower-case install id (`X-IRCFiber-Device`); the flat fields above are the account's,
     /// the defaults a new device starts from (and what header-less clients read and write).
@@ -863,6 +866,7 @@ struct UserPreferences {
         j["timestampFormat"] = Json(timestampFormat);
         j["chatScalePct"] = Json(chatScalePct);
         j["language"] = Json(language);
+        j["showSidebarTooltips"] = Json(showSidebarTooltips);
         j["clientPrefs"] = clientPrefs.clone;
         auto devs = Json.emptyObject;
         foreach (id, ref d; devices) {
@@ -1102,6 +1106,14 @@ struct UserPreferences {
                 p.language = v.get!string;
             else {
                 logFieldInvalid(userId, "language", v.type, "\"\" or a supported language code");
+                needsRepair = true;
+            }
+        }
+        if (auto v = "showSidebarTooltips" in json) {
+            if (v.type == Json.Type.bool_)
+                p.showSidebarTooltips = v.get!bool;
+            else {
+                logFieldInvalid(userId, "showSidebarTooltips", v.type, "bool");
                 needsRepair = true;
             }
         }
@@ -2820,6 +2832,24 @@ unittest {
     bad["language"] = Json("xx");
     const b = UserPreferences.fromJson(bad);
     assert(b.needsRepair && b.prefs.language == "");
+}
+
+@("showSidebarTooltips round-trips; a blob without it keeps tooltips on; a wrong type repairs to on")
+unittest {
+    UserPreferences p;
+    p.showSidebarTooltips = false;
+    const r = UserPreferences.fromJson(p.toJson());
+    assert(!r.needsRepair && !r.prefs.showSidebarTooltips);
+
+    auto older = p.toJson();
+    older.remove("showSidebarTooltips");
+    const o = UserPreferences.fromJson(older);
+    assert(!o.needsRepair && o.prefs.showSidebarTooltips);
+
+    auto bad = p.toJson();
+    bad["showSidebarTooltips"] = Json("off");
+    const b = UserPreferences.fromJson(bad);
+    assert(b.needsRepair && b.prefs.showSidebarTooltips);
 }
 
 @("checkDisplayPrefsPatch: type and enum errors, unknown keys ignored, any flag")
