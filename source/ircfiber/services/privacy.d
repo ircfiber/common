@@ -5,9 +5,9 @@
  * Decides whether one outgoing line, or one message to a service, carries
  * material that must never reach optimistic echoes, input history, the
  * ordinary command list, scrollback, snapshots or logs: credentials
- * (IDENTIFY, REGISTER, GROUP, RECOVER/GHOST/RELEASE, CONFIRM codes,
- * SET PASSWORD, OperServ LOGIN) and private memo traffic (MemoServ SEND,
- * RSEND, READ, ...). Ordinary chat and non-service targets are never
+ * (IDENTIFY, REGISTER, GROUP, RECOVER/REGAIN/GHOST/RELEASE, CONFIRM and
+ * VERIFY codes, SET PASSWORD, OperServ LOGIN) and private memo traffic
+ * (MemoServ SEND, RSEND, READ, ...). Ordinary chat and non-service targets are never
  * matched: the classifier is an allowlist of service commands, not a
  * blanket suppression rule.
  *
@@ -49,7 +49,12 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             switch (verb) {
                 case "IDENTIFY": case "ID": case "LOGIN": case "REGISTER": case "GROUP":
                 case "RECOVER": case "GHOST": case "RELEASE": case "CONFIRM": case "RESETPASS":
+                case "REGAIN": case "VERIFY": case "SETPASS":
                     return true;
+                case "DROP": case "LOGOUT":
+                    // Atheme: `DROP <nick> <password>`, `LOGOUT <nick> <password>`.
+                    word(rest);
+                    return word(rest).length > 0;
                 case "SET": {
                     const option = upperWord(rest);
                     return option == "PASSWORD" || option == "PASS" || option == "EMAIL";
@@ -72,6 +77,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
         case ServiceId.memoServ:
             switch (verb) {
                 case "SEND": case "RSEND": case "SENDALL": case "STAFF": case "READ":
+                case "SENDOPS": case "SENDGROUP": case "CHECK": case "CANCEL":
                     return true;
                 default:
                     return false;
@@ -82,7 +88,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             switch (verb) {
                 // Anope 1.x/Atheme channel passwords; never sent by this UI,
                 // but a pasted one must not be echoed either.
-                case "IDENTIFY":
+                case "IDENTIFY": case "GETKEY": case "ENTRYMSG": case "SEEN":
                     return true;
                 case "SET": {
                     // SET <#chan> PASSWORD <pw> | SET <#chan> MLOCK <+k key>
@@ -105,6 +111,8 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             if (verb == "GLOBAL") return true;
             return verb == "QUEUE" && upperWord(rest) == "ADD";
         case ServiceId.botServ:
+            // The pending request is private; the actual bot message is not.
+            return verb == "SAY" || verb == "ACT";
         case ServiceId.hostServ:
             return false;
     }
@@ -252,6 +260,8 @@ private bool sensitiveLineOne(string line, const ServicesConfig cfg) @safe pure 
             return isSensitiveServiceMessage(ServiceId.operServ, trailing(rest));
         case "CS": case "CHANSERV":
             return isSensitiveServiceMessage(ServiceId.chanServ, trailing(rest));
+        case "BS": case "BOTSERV":
+            return isSensitiveServiceMessage(ServiceId.botServ, trailing(rest));
         case "IDENTIFY": case "ID": case "LOGIN":
             // ircd aliases straight to NickServ (`IDENTIFY <pass>`, the
             // managed InspIRCd `ID <pass>` → SQUERY NickServ :IDENTIFY).
@@ -337,6 +347,14 @@ unittest {
     assert(sensitiveServiceLine("PRIVMSG NickServ :RECOVER me pw", cfg));
     assert(sensitiveServiceLine("PRIVMSG MemoServ :SEND bob private words", cfg));
     assert(sensitiveServiceLine("PRIVMSG MemoServ :READ 3", cfg));
+    assert(sensitiveServiceLine("MS CANCEL bob", cfg));
+    assert(sensitiveServiceLine("PRIVMSG MemoServ :CHECK bob", cfg));
+    assert(sensitiveServiceLine("CS GETKEY #private", cfg));
+    assert(sensitiveServiceLine("PRIVMSG ChanServ :ENTRYMSG #private LIST", cfg));
+    assert(sensitiveServiceLine("PRIVMSG ChanServ :SEEN bob", cfg));
+    assert(sensitiveServiceLine("BS ACT #room waves", cfg));
+    assert(sensitiveServiceLine("PRIVMSG BotServ :SAY #room hello", cfg));
+    assert(!sensitiveServiceLine(":RelayBot!b@example.org PRIVMSG #room :hello", cfg));
     assert(sensitiveServiceLine("PRIVMSG OperServ :LOGIN operpw", cfg));
     assert(sensitiveServiceLine("NS IDENTIFY hunter2", cfg));
     assert(sensitiveServiceLine("NICKSERV :identify hunter2", cfg));
@@ -405,6 +423,19 @@ unittest {
     assert(!sensitiveServiceLine("PRIVMSG NickServ2 :IDENTIFY x", cfg));
     assert(!sensitiveServiceLine("JOIN #identify", cfg));
     assert(!sensitiveServiceLine("", cfg));
+}
+
+@("privacy: Atheme commands that carry a password, a code or a memo are sensitive")
+unittest {
+    ServicesConfig cfg;
+    assert(sensitiveServiceLine("PRIVMSG NickServ :REGAIN me canary", cfg));
+    assert(sensitiveServiceLine("NS VERIFY REGISTER me canary", cfg));
+    assert(sensitiveServiceLine("PRIVMSG NickServ :SETPASS me key canary", cfg));
+    assert(sensitiveServiceLine("PRIVMSG NickServ :DROP me canary", cfg));
+    assert(sensitiveServiceLine("PRIVMSG NickServ :LOGOUT me canary", cfg));
+    assert(!sensitiveServiceLine("PRIVMSG NickServ :DROP me", cfg));
+    assert(!sensitiveServiceLine("PRIVMSG NickServ :LOGOUT", cfg));
+    assert(sensitiveServiceLine("PRIVMSG MemoServ :SENDOPS #c private words", cfg));
 }
 
 @("privacy: an AJOIN entry carrying a channel key is sensitive")
