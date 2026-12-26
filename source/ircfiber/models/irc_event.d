@@ -262,7 +262,34 @@ struct IRCRawEvent {
         }
         return j;
     }
-    
+
+    /// A channel line whose message identity does not depend on the recipient.
+    bool sharedLine() const @safe {
+        return (command == "PRIVMSG" || command == "NOTICE")
+            && channel.length && (channel[0] == '#' || channel[0] == '&')
+            && !bncSession.length && !bncBinding.length && !bncRequest.length
+            && getMsgid().length;
+    }
+
+    /// Keep delivery identities per event; only the shared body is reusable.
+    string toCompactText() const {
+        import std.conv : to;
+        if (!sharedLine()) return toCompactJson().toString();
+
+        const tail = sharedLineTail!compactBody(this);
+        return `{"network":` ~ Json(network).toString() ~ `,"nid":` ~ Json(networkId).toString()
+            ~ `,"i":` ~ Json(id).toString() ~ `,"eid":` ~ eid.to!string ~ "," ~ tail;
+    }
+
+    private static Json compactBody(const ref IRCRawEvent event) {
+        auto j = event.toCompactJson();
+        j.remove("network");
+        j.remove("nid");
+        j.remove("i");
+        j.remove("eid");
+        return j;
+    }
+
     /// Set the params array
     void setParams(string[] p) {
         paramsJson = serializeToJson(p).toString();
@@ -270,27 +297,50 @@ struct IRCRawEvent {
     
     /// Get the params array
     string[] getParams() const @safe {
+        struct Entry { string source; string[] parsed; }
+        static Entry[64] cache;
+        auto slot = &cache[hashOf(paramsJson) % cache.length];
         try {
-            return deserializeJson!(string[])(parseJsonString(paramsJson));
-        } catch (Exception e) {
+            if (slot.source !is paramsJson)
+                *slot = Entry(paramsJson, deserializeJson!(string[])(parseJsonString(paramsJson)));
+            // Routing callers can rewrite the params they receive.
+            return slot.parsed.dup;
+        } catch (Exception) {
             return [];
         }
     }
 
     /// Add a tag
     void addTag(string key, string value) {
+        struct Entry { string from, key, value, to; }
+        static Entry[64] cache;
+        auto slot = &cache[hashOf(tagsJson) % cache.length];
+        if (slot.to.length && tagsJson is slot.from && key == slot.key && value == slot.value) {
+            tagsJson = slot.to;
+            return;
+        }
+        // Do not mutate parsedTags(): Json objects share their backing map.
         auto tags = parseJsonString(tagsJson);
         tags[key] = Json(value);
-        tagsJson = tags.toString();
+        const updated = tags.toString();
+        *slot = Entry(tagsJson, key, value, updated);
+        tagsJson = updated;
+    }
+
+    private static Json parsedTags(string source) @safe {
+        struct Entry { string source; Json parsed; }
+        static Entry[64] cache;
+        auto slot = &cache[hashOf(source) % cache.length];
+        if (slot.source !is source) *slot = Entry(source, parseJsonString(source));
+        return slot.parsed;
     }
 
     /// Get a tag value by key. Returns "" if not found.
     string getTag(string key) const @safe {
         try {
-            auto tags = parseJsonString(tagsJson);
-            if (tags.type == Json.Type.object && key in tags) {
-                return tags[key].get!string;
-            }
+            const tags = parsedTags(tagsJson);
+            if (tags.type == Json.Type.object)
+                if (auto value = key in tags) return value.get!string;
         } catch (Exception) {}
         return "";
     }
@@ -299,7 +349,7 @@ struct IRCRawEvent {
     /// `getTag` return `""`, so presence needs this.
     bool hasTag(string key) const @safe {
         try {
-            auto tags = parseJsonString(tagsJson);
+            const tags = parsedTags(tagsJson);
             return tags.type == Json.Type.object && (key in tags) !is null;
         } catch (Exception) {}
         return false;
@@ -483,6 +533,25 @@ struct IRCRawEvent {
         e.failInfoPayload = fi.toString();
         return e;
     }
+}
+
+/// One thread-local cache per projection (wire/journal or hot scrollback).
+/// Only use for sharedLine() events. Parsed strings have immutable backing;
+/// session-specific changes to any body field cause a miss, never a partial hit.
+package(ircfiber) string sharedLineTail(alias makeBody, Args...)(
+        const ref IRCRawEvent event, Args args) {
+    struct Entry { IRCRawEvent of; string tail; }
+    static Entry[64] cache;
+    auto slot = &cache[hashOf(event.tagsJson) % cache.length];
+    const of = &slot.of;
+    if (!slot.tail.length || of.tagsJson !is event.tagsJson || of.paramsJson !is event.paramsJson
+            || of.text !is event.text || of.prefix !is event.prefix || of.command != event.command
+            || of.channel != event.channel || of.nick != event.nick || of.hostmask != event.hostmask
+            || of.timestampMs != event.timestampMs) {
+        const body = makeBody(event, args).toString();
+        *slot = Entry(event, body[1 .. $]); // caller supplies the per-delivery fields and opening brace
+    }
+    return slot.tail;
 }
 
 @("IRCRawEvent setParams and getParams roundtrip")
