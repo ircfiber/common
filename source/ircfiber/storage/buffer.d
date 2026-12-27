@@ -10,7 +10,7 @@ import vibe.core.log;
 import vibe.data.json;
 import vibe.db.redis.redis;
 
-import ircfiber.models.irc_event : IRCRawEvent, sharedLineTail;
+import ircfiber.models.irc_event : IRCRawEvent, sharedLineTail, validAgentRunTag;
 import ircfiber.models.network : normalizeChannelName;
 import ircfiber.storage.redis : RedisStorage;
 import ircfiber.db.history_page : HistoryBoundary, HistoryRow, HistoryTierPage, compareHistoryBoundaries,
@@ -275,6 +275,19 @@ private void appendReplyReactionTags(ref Json msg, ref const(IRCRawEvent) event)
     try tags = parseJsonString(event.tagsJson);
     catch (Exception) { return; }
     if (tags.type != Json.Type.object) return;
+    if (auto account = "account" in tags) {
+        if (account.type == Json.Type.string) {
+            const name = account.get!string;
+            if (name.length && name != "*") msg["a"] = Json(sanitizeUtf8(name));
+        }
+    }
+    // Only message references survive replay; TAGMSG steps are live only.
+    if (event.command != "TAGMSG") {
+        if (auto tag = "+ircfiber.com/run" in tags) {
+            if (tag.type == Json.Type.string && validAgentRunTag(tag.get!string, event.command))
+                msg["ar"] = *tag;
+        }
+    }
     static immutable string[3][3] fields = [
         ["rp", "+reply", "+draft/reply"],
         ["rx", "+react", "+draft/react"],
@@ -1091,11 +1104,6 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         // as its own row instead of folding it onto the original.
         auto editOf = event.getTag("edit_of");
         if (editOf.length) msg["eo"] = Json(sanitizeUtf8(editOf));
-        // IRCv3 account-tag (compact `a`). Same reason as `fm` — hand-built
-        // row, so the key must be repeated or reloads render history rows
-        // without the services badge.
-        auto acct = event.getTag("account");
-        if (acct.length && acct != "*") msg["a"] = Json(sanitizeUtf8(acct));
         appendReplyReactionTags(msg, event);
 
         // Phase tag classifies `_server` buffer events as connection

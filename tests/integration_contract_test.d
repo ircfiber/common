@@ -13,6 +13,7 @@ import ircfiber.irc.engine_janitor : EngineJanitor;
 import ircfiber.logging : logException;
 import ircfiber.db.upload_category : uploadCategory, uploadOriginalName;
 import ircfiber.db.upload_library : uploadLibraryPage;
+import ircfiber.models.irc_event : IRCRawEvent;
 import vibe.core.task : Task;
 
 // Compatibility is intentionally the strict, private reporting contract, not
@@ -81,6 +82,18 @@ void main() {
     try uploadLibraryPage("");
     catch (Exception) ownerRejected = true;
     assert(ownerRejected, "ownerless upload library requests must fail before any database access");
+
+    IRCRawEvent tagged;
+    tagged.command = "PRIVMSG";
+    tagged.tagsJson = `{"account":"alice","+ircfiber.com/run":"9007199254740993/ask/2"}`;
+    assert(tagged.toCompactJson()["ar"].get!string == "9007199254740993/ask/2");
+    tagged.tagsJson = `{"+ircfiber.com/run":"19/step/3","+typing":"active"}`;
+    const chat = tagged.toCompactJson();
+    assert(!("ar" in chat) && !("typing" in chat));
+    tagged.command = "TAGMSG";
+    const typing = tagged.toCompactJson();
+    assert(typing["ar"].get!string == "19/step/3" && typing["typing"].get!string == "active");
+
     configureErrorReporting(false, "", "test", "1", "test");
     bool fiberRan, watchedRan;
     safeFiberRun("contract", "fixture", {
