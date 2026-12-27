@@ -90,8 +90,10 @@ struct ModerationMaskParams {
 }
 struct ModerationKickParams { string channel; ModerationOperation operation; string targetNick; string reason; }
 struct ModerationRankParams { string channel; ModerationOperation operation; string targetNick; ModerationRank rank; }
-struct ModerationListParams { string channel; string mask; }
-struct ModerationRemoveParams { string channel; string mask; string setBy; uint setAt; }
+/// Only the gateway's existing expiry journal sets gatewayExpiry. Its exact
+/// live-mode receipts must not be reinterpreted as native Atheme quiets.
+struct ModerationListParams { string channel; string mask; bool gatewayExpiry; }
+struct ModerationRemoveParams { string channel; string mask; string setBy; uint setAt; bool gatewayExpiry; }
 struct AccountParams { string account; string targetNick; }
 struct ChannelRegisterParams { string channel; string description; }
 struct AccessParams { string channel; string account; string targetNick; AccessProvider provider; string value; }
@@ -501,16 +503,19 @@ Json validateParams(ServiceAction action, Json j) {
         }
         case ServiceAction.channelModerationReview: return moderationReviewParams(j);
         case ServiceAction.channelModerationApply: return moderationApplyParams(j);
-        case ServiceAction.channelModerationList: {
-            auto result = decode!ModerationListParams(j, ["mask"]);
-            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
-            return result;
-        }
+        case ServiceAction.channelModerationList:
         case ServiceAction.channelModerationRemove: {
-            auto result = decode!ModerationRemoveParams(j);
-            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
-            token(result["setBy"].get!string);
-            enforce(result["setAt"].get!uint > 0, "Invalid ban time");
+            const removing = action == ServiceAction.channelModerationRemove;
+            auto result = removing ? decode!ModerationRemoveParams(j, ["gatewayExpiry"])
+                : decode!ModerationListParams(j, ["mask", "gatewayExpiry"]);
+            const mask = result["mask"].get!string;
+            enforce(mask.length <= 256, "Invalid ban mask");
+            if (result["gatewayExpiry"].get!bool) enforce(mask.length, "Missing expiry mask");
+            else result.remove("gatewayExpiry");
+            if (removing) {
+                token(result["setBy"].get!string);
+                enforce(result["setAt"].get!uint > 0, "Invalid ban time");
+            }
             return result;
         }
         case ServiceAction.channelTopicSet: return decode!TopicParams(j, ["topic"]);
@@ -1005,8 +1010,14 @@ private string optionalString(Json j, string key) {
             `{"channel":"#c","operation":"unban","targetNick":"bob"}`,
             `{"channel":"#c","operation":"kick","targetNick":"bob","durationSec":60}`]) refused(apply, text);
 
+    alias list = ServiceAction.channelModerationList;
     alias remove = ServiceAction.channelModerationRemove;
+    assert(validateParams(list, parse(`{"channel":"#c"}`))["gatewayExpiry"].type == Json.Type.undefined);
+    refused(list, `{"channel":"#c","gatewayExpiry":true}`);
+    refused(review, `{"channel":"#c","operation":"unban","mask":"m:*!*@x","gatewayExpiry":true}`);
     accepted(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ!s@s","setAt":1700000000}`);
+    accepted(remove, `{"channel":"#c","mask":"m:*!*@x","setBy":"op!u@h","setAt":1700000000,"gatewayExpiry":true}`);
+    refused(remove, `{"channel":"#c","mask":"m:*!*@x","setBy":"op!u@h","setAt":1700000000,"gatewayExpiry":"true"}`);
     refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ"}`);
     refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ","setAt":0}`);
 
