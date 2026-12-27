@@ -4,6 +4,7 @@ import vibe.data.json;
 import std.algorithm : canFind;
 import std.conv : to;
 import std.exception : enforce;
+import std.string : strip;
 import std.traits : FieldNameTuple;
 import std.utf : validate;
 import std.uuid : UUID;
@@ -31,7 +32,9 @@ enum ServiceAction {
     channelSync, channelClone, channelUp, channelDown, channelSeen,
     channelInvite, channelUnbanSelf, channelJoinWithKey,
     botSay, botAct, memoCheck, memoCancel, channelClonePreview, channelJoinAssist,
-    channelModerationReview, channelModerationApply, channelModerationList, channelModerationRemove
+    channelModerationReview, channelModerationApply, channelModerationList, channelModerationRemove,
+    groupInfo, memoSendGroup, memoSendOps, memoOpsInfo,
+    channelRecover, channelBanSearch
 }
 
 enum ServiceStatus { confirmed, rejected, unconfirmed, unavailable, stale }
@@ -46,8 +49,8 @@ enum AccountSetOption { display, protect, autoop, keepmodes, unlisted, greet, la
 /// Which way a relay copies messages. `in` is a D keyword, so the browser's
 /// `in` is converted by `relayDirectionFrom`/`relayDirectionName`.
 enum RelayDirection { in_, both }
-enum ChannelOption { restricted, secureOps, peace, persist, privateChannel, signKick }
-enum ChannelOptionValue { on, off, level }
+enum ChannelOption { restricted, secureOps, peace, persist, privateChannel, signKick, guard, pubAcl, verbose, antiflood }
+enum ChannelOptionValue { on, off, level, ops, quiet, kickBan, aKill }
 /// Anope's omitted scope or ALL replaces the channel. Neither is a wire option.
 enum ChannelCloneScope { access, akick, levels }
 enum ModerationOperation { ban, mute, kick, rank, unban }
@@ -80,13 +83,17 @@ struct ModerationMaskParams {
     string mask;
     uint durationSec;
     string reason;
-    /// Always is a native auto-kick, which also removes a matching member now.
+    /// Explicit acknowledgement of a permanent auto-kick.
     bool kick;
+    /// Set only by the gateway from an Atheme-owned review, never by the browser.
+    bool nativeAtheme;
 }
 struct ModerationKickParams { string channel; ModerationOperation operation; string targetNick; string reason; }
 struct ModerationRankParams { string channel; ModerationOperation operation; string targetNick; ModerationRank rank; }
-struct ModerationListParams { string channel; string mask; }
-struct ModerationRemoveParams { string channel; string mask; string setBy; uint setAt; }
+/// Only the gateway's existing expiry journal sets gatewayExpiry. Its exact
+/// live-mode receipts must not be reinterpreted as native Atheme quiets.
+struct ModerationListParams { string channel; string mask; bool gatewayExpiry; }
+struct ModerationRemoveParams { string channel; string mask; string setBy; uint setAt; bool gatewayExpiry; }
 struct AccountParams { string account; string targetNick; }
 struct ChannelRegisterParams { string channel; string description; }
 struct AccessParams { string channel; string account; string targetNick; AccessProvider provider; string value; }
@@ -116,6 +123,8 @@ struct HostRequestParams { string host; }
 struct MemoListParams { string channel; }
 struct MemoReadParams { string selection; string channel; }
 struct MemoSendParams { string recipient; string targetNick; string text; }
+struct GroupInfoParams { string group; }
+struct GroupMemoParams { string group; string text; }
 struct MemoDeleteParams { uint number; string channel; }
 struct MemoDeleteAllParams { bool all; string channel; }
 struct MemoIgnoreParams { string entry; }
@@ -332,7 +341,8 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.channelOptionList: case ServiceAction.channelOptionSet:
         case ServiceAction.channelEntryMessageList: case ServiceAction.channelEntryMessageAdd:
         case ServiceAction.channelEntryMessageRemove:
-        case ServiceAction.channelSync: case ServiceAction.channelClone: case ServiceAction.channelClonePreview:
+        case ServiceAction.channelSync: case ServiceAction.channelRecover: case ServiceAction.channelBanSearch:
+        case ServiceAction.channelClone: case ServiceAction.channelClonePreview:
         case ServiceAction.channelUp: case ServiceAction.channelDown: case ServiceAction.channelSeen:
         case ServiceAction.channelInvite: case ServiceAction.channelUnbanSelf:
         case ServiceAction.channelJoinAssist: case ServiceAction.channelJoinWithKey:
@@ -358,7 +368,9 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.hostInfo: case ServiceAction.hostRequest: case ServiceAction.hostOn:
         case ServiceAction.hostOff: case ServiceAction.hostWaiting: case ServiceAction.hostActivate:
         case ServiceAction.hostReject: return ServiceId.hostServ;
+        case ServiceAction.groupInfo: return ServiceId.groupServ;
         case ServiceAction.memoList: case ServiceAction.memoRead: case ServiceAction.memoSend:
+        case ServiceAction.memoSendGroup: case ServiceAction.memoSendOps: case ServiceAction.memoOpsInfo:
         case ServiceAction.memoDelete: case ServiceAction.memoIgnoreList: case ServiceAction.memoIgnoreAdd:
         case ServiceAction.memoIgnoreRemove: case ServiceAction.memoSettings:
         case ServiceAction.memoLimitSet: case ServiceAction.memoCheck: case ServiceAction.memoCancel:
@@ -375,10 +387,11 @@ bool isMutation(ServiceAction action) pure nothrow {
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
         case ServiceAction.channelOptionList: case ServiceAction.channelEntryMessageList:
         case ServiceAction.channelSeen: case ServiceAction.memoCheck: case ServiceAction.channelClonePreview:
+        case ServiceAction.channelBanSearch: case ServiceAction.memoOpsInfo:
         case ServiceAction.channelJoinAssist:
         case ServiceAction.channelModerationReview: case ServiceAction.channelModerationList:
         case ServiceAction.botList: case ServiceAction.botInfo: case ServiceAction.relayStatus:
-        case ServiceAction.accountInfo:
+        case ServiceAction.accountInfo: case ServiceAction.groupInfo:
         case ServiceAction.accountGroups: case ServiceAction.hostInfo: case ServiceAction.memoList:
         case ServiceAction.operStats: case ServiceAction.akillList: case ServiceAction.akillView:
         case ServiceAction.hostWaiting: case ServiceAction.globalQueue: case ServiceAction.memoIgnoreList:
@@ -457,6 +470,7 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.channelOptionList: case ServiceAction.channelEntryMessageList:
         case ServiceAction.channelSync: case ServiceAction.channelUp: case ServiceAction.channelDown:
         case ServiceAction.channelUnbanSelf: case ServiceAction.channelJoinWithKey: case ServiceAction.channelJoinAssist:
+        case ServiceAction.channelRecover: case ServiceAction.channelBanSearch: case ServiceAction.memoOpsInfo:
         case ServiceAction.botInfo: case ServiceAction.botUnassign:
         case ServiceAction.relayStatus: case ServiceAction.relayApprove: case ServiceAction.relayPause:
         case ServiceAction.relayResume: case ServiceAction.relayDisconnect: return decode!ChannelParams(j);
@@ -489,23 +503,31 @@ Json validateParams(ServiceAction action, Json j) {
         }
         case ServiceAction.channelModerationReview: return moderationReviewParams(j);
         case ServiceAction.channelModerationApply: return moderationApplyParams(j);
-        case ServiceAction.channelModerationList: {
-            auto result = decode!ModerationListParams(j, ["mask"]);
-            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
-            return result;
-        }
+        case ServiceAction.channelModerationList:
         case ServiceAction.channelModerationRemove: {
-            auto result = decode!ModerationRemoveParams(j);
-            enforce(result["mask"].get!string.length <= 256, "Invalid ban mask");
-            token(result["setBy"].get!string);
-            enforce(result["setAt"].get!uint > 0, "Invalid ban time");
+            const removing = action == ServiceAction.channelModerationRemove;
+            auto result = removing ? decode!ModerationRemoveParams(j, ["gatewayExpiry"])
+                : decode!ModerationListParams(j, ["mask", "gatewayExpiry"]);
+            const mask = result["mask"].get!string;
+            enforce(mask.length <= 256, "Invalid ban mask");
+            if (result["gatewayExpiry"].get!bool) enforce(mask.length, "Missing expiry mask");
+            else result.remove("gatewayExpiry");
+            if (removing) {
+                token(result["setBy"].get!string);
+                enforce(result["setAt"].get!uint > 0, "Invalid ban time");
+            }
             return result;
         }
         case ServiceAction.channelTopicSet: return decode!TopicParams(j, ["topic"]);
         case ServiceAction.channelOptionSet: {
             auto result = decode!ChannelOptionParams(j);
-            enforce(result["value"].get!string != "level" || result["option"].get!string == "signKick",
-                "Only SIGNKICK supports the LEVEL value");
+            const option = result["option"].get!string;
+            const value = result["value"].get!string;
+            enforce(value == "on" || value == "off"
+                || option == "signKick" && value == "level"
+                || option == "verbose" && value == "ops"
+                || option == "antiflood" && ["quiet", "kickBan", "aKill"].canFind(value),
+                "Invalid value for channel option");
             return result;
         }
         case ServiceAction.channelSeen: return decode!ChannelTargetParams(j);
@@ -572,6 +594,9 @@ Json validateParams(ServiceAction action, Json j) {
             return result;
         }
         case ServiceAction.memoSend: return decode!MemoSendParams(j, ["targetNick"]);
+        case ServiceAction.groupInfo: return decode!GroupInfoParams(j);
+        case ServiceAction.memoSendGroup: return fanoutMemo(decode!GroupMemoParams(j));
+        case ServiceAction.memoSendOps: return fanoutMemo(decode!ChannelTextParams(j));
         case ServiceAction.memoCheck: case ServiceAction.memoCancel:
             return decode!AccountParams(j, ["targetNick"]);
         case ServiceAction.memoDelete: {
@@ -607,6 +632,12 @@ Json validateParams(ServiceAction action, Json j) {
     }
 }
 
+private Json fanoutMemo(Json params) {
+    const text = params["text"].get!string;
+    enforce(text.strip.length && !containsControl(text), "Invalid memo text");
+    return params;
+}
+
 private Json moderationReviewParams(Json j) {
     auto result = decode!ModerationReviewParams(j, ["targetNick", "mask"]);
     const operation = result["operation"].get!string.to!ModerationOperation;
@@ -625,9 +656,11 @@ private Json moderationApplyParams(Json j) {
     final switch (requiredString(j, "operation").to!ModerationOperation) {
         case ModerationOperation.ban:
         case ModerationOperation.mute: {
-            auto result = decode!ModerationMaskParams(j, ["targetNick", "mask", "reason", "kick"]);
+            auto result = decode!ModerationMaskParams(j, ["targetNick", "mask", "reason", "kick", "nativeAtheme"]);
             const mute = result["operation"].get!string == "mute";
             const explicitMask = result["subject"].get!string == "mask";
+            const nativeAtheme = result["nativeAtheme"].get!bool;
+            if (!nativeAtheme) result.remove("nativeAtheme");
             const mask = result["mask"].get!string;
             const duration = result["durationSec"].get!uint;
             enforce(mask.length <= 256, "Invalid ban mask");
@@ -637,15 +670,20 @@ private Json moderationApplyParams(Json j) {
                 enforce(!mute, "This moderation requires a live nickname");
                 userHostMask(mask);
             }
-            enforce(duration == 0 ? !mute
+            if (nativeAtheme) {
+                enforce(!explicitMask, "Native Atheme moderation requires a live nickname");
+                enforce(mute ? !duration : duration % 60 == 0, "Invalid native Atheme duration");
+            }
+            enforce(duration == 0 ? !mute || nativeAtheme
                 : duration >= MODERATION_MIN_DURATION && duration <= MODERATION_MAX_DURATION,
                 "Invalid moderation duration");
-            moderationReason(result["reason"].get!string);
-            const autoKick = !duration && !explicitMask;
+            const reason = result["reason"].get!string;
+            moderationReason(reason);
+            const autoKick = !mute && !duration && !explicitMask;
             enforce(result["kick"].get!bool == autoKick, "A permanent auto-kick must accept its kick");
-            // A plain +b has nowhere to show one.
-            enforce(!result["reason"].get!string.length || autoKick,
-                "Only a kick or permanent auto-kick has a reason");
+            // A native Atheme AKICK can carry a public reason, never a private note.
+            enforce(!reason.length || (autoKick || nativeAtheme && !mute)
+                && (!nativeAtheme || !reason.canFind('|')), "Invalid reason for this moderation action");
             return result;
         }
         case ModerationOperation.kick: {
@@ -754,6 +792,7 @@ private Json decode(T)(Json j, string[] optional = []) {
                 if (text.length || !optional.canFind(field)) channelIdentifier(text);
             }
             else static if (field == "account") accountIdentifier(text, optional.canFind(field));
+            else static if (field == "group") groupIdentifier(text);
             else static if (field == "targetNick" || field == "nick" || field == "bot")
                 nickIdentifier(text, optional.canFind(field));
             else static if (field == "recipient") {
@@ -807,6 +846,45 @@ void accountIdentifier(string value, bool allowEmpty = false) {
     token(value);
     enforce(value.length <= 128 && !"#&+!".canFind(value[0]), "Invalid service account");
     foreach (c; value) enforce(!"@!*,?:".canFind(c), "Invalid service account");
+}
+
+/// Atheme group names include the leading `!` in their 31-byte limit.
+/// Keep groups on typed routes; they are not NickServ accounts.
+void groupIdentifier(string value) {
+    enforce(value.length >= 2 && value.length <= 31 && value[0] == '!', "Invalid services group");
+    accountIdentifier(value[1 .. $]);
+}
+
+@("services protocol: group memo targets cannot enter the ordinary account route")
+unittest {
+    import std.exception : assertThrown;
+
+    auto groupMemo = validateParams(ServiceAction.memoSendGroup, parseJsonString(
+        `{"group":"!release-team","text":"Private memo"}`));
+    assert(groupMemo["group"].get!string == "!release-team");
+    assertThrown(validateParams(ServiceAction.memoSendGroup, parseJsonString(
+        `{"group":"release-team","text":"Private memo"}`)));
+    assertThrown(validateParams(ServiceAction.memoSendGroup, parseJsonString(
+        `{"group":"!team*","text":"Private memo"}`)));
+    assertThrown(validateParams(ServiceAction.memoSendGroup, parseJsonString(
+        `{"group":"!release-team","text":"Private memo","channel":"#general"}`)));
+    assertThrown(validateParams(ServiceAction.memoSend, parseJsonString(
+        `{"recipient":"!release-team","text":"Private memo"}`)));
+    assertThrown(validateParams(ServiceAction.memoSendOps, parseJsonString(
+        `{"channel":"release-team","text":"Private memo"}`)));
+    assertThrown(validateParams(ServiceAction.memoSendGroup, parseJsonString(
+        `{"group":"!release-team","text":"\u0001ACTION forged\u0001"}`)));
+}
+
+@("services protocol: Atheme option variants cannot be applied to a different option")
+unittest {
+    import std.exception : assertThrown;
+    assert(validateParams(ServiceAction.channelOptionSet, parseJsonString(
+        `{"channel":"#release","option":"verbose","value":"ops"}`))["value"].get!string == "ops");
+    assertThrown(validateParams(ServiceAction.channelOptionSet, parseJsonString(
+        `{"channel":"#release","option":"restricted","value":"ops"}`)));
+    assertThrown(validateParams(ServiceAction.channelOptionSet, parseJsonString(
+        `{"channel":"#release","option":"verbose","value":"kickBan"}`)));
 }
 
 void nickIdentifier(string value, bool allowEmpty = false) {
@@ -910,6 +988,8 @@ private string optionalString(Json j, string key) {
     accepted(apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":86400}`);
     accepted(apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":0,"reason":"spam","kick":true}`);
     accepted(apply, `{"channel":"#c","operation":"ban","subject":"mask","mask":"*!*@x","durationSec":0}`);
+    accepted(apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":86400,"nativeAtheme":true,"reason":"spam"}`);
+    accepted(apply, `{"channel":"#c","operation":"mute","targetNick":"bob","subject":"account","durationSec":0,"nativeAtheme":true}`);
     accepted(apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
     accepted(apply, `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"none"}`);
     foreach (text; [
@@ -923,12 +1003,21 @@ private string optionalString(Json j, string key) {
             `{"channel":"#c","operation":"mute","targetNick":"bob","subject":"account","durationSec":0}`,
             `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"mask","mask":"*!*@x","durationSec":60}`,
             `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":60,"reason":"unseen"}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":86400,"nativeAtheme":true,"reason":"public|note"}`,
+            `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":61,"nativeAtheme":true}`,
+            `{"channel":"#c","operation":"mute","targetNick":"bob","subject":"account","durationSec":60,"nativeAtheme":true}`,
             `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"q"}`,
             `{"channel":"#c","operation":"unban","targetNick":"bob"}`,
             `{"channel":"#c","operation":"kick","targetNick":"bob","durationSec":60}`]) refused(apply, text);
 
+    alias list = ServiceAction.channelModerationList;
     alias remove = ServiceAction.channelModerationRemove;
+    assert(validateParams(list, parse(`{"channel":"#c"}`))["gatewayExpiry"].type == Json.Type.undefined);
+    refused(list, `{"channel":"#c","gatewayExpiry":true}`);
+    refused(review, `{"channel":"#c","operation":"unban","mask":"m:*!*@x","gatewayExpiry":true}`);
     accepted(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ!s@s","setAt":1700000000}`);
+    accepted(remove, `{"channel":"#c","mask":"m:*!*@x","setBy":"op!u@h","setAt":1700000000,"gatewayExpiry":true}`);
+    refused(remove, `{"channel":"#c","mask":"m:*!*@x","setBy":"op!u@h","setAt":1700000000,"gatewayExpiry":"true"}`);
     refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ"}`);
     refused(remove, `{"channel":"#c","mask":"account:bob","setBy":"ChanServ","setAt":0}`);
 

@@ -49,7 +49,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             switch (verb) {
                 case "IDENTIFY": case "ID": case "LOGIN": case "REGISTER": case "GROUP":
                 case "RECOVER": case "GHOST": case "RELEASE": case "CONFIRM": case "RESETPASS":
-                case "REGAIN": case "VERIFY": case "SETPASS":
+                case "REGAIN": case "VERIFY": case "SETPASS": case "TAXONOMY":
                     return true;
                 case "DROP": case "LOGOUT":
                     // Atheme: `DROP <nick> <password>`, `LOGOUT <nick> <password>`.
@@ -88,7 +88,7 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
             switch (verb) {
                 // Anope 1.x/Atheme channel passwords; never sent by this UI,
                 // but a pasted one must not be echoed either.
-                case "IDENTIFY": case "GETKEY": case "ENTRYMSG": case "SEEN":
+                case "IDENTIFY": case "GETKEY": case "ENTRYMSG": case "SEEN": case "TAXONOMY": case "WHY":
                     return true;
                 case "SET": {
                     // SET <#chan> PASSWORD <pw> | SET <#chan> MLOCK <+k key>
@@ -113,9 +113,25 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
         case ServiceId.botServ:
             // The pending request is private; the actual bot message is not.
             return verb == "SAY" || verb == "ACT";
+        case ServiceId.groupServ:
+            // Group information may include private email and access metadata.
+            if (verb == "INFO" || verb == "FLAGS") return true;
+            if (verb != "SET") return false;
+            word(rest);
+            return upperWord(rest) == "EMAIL";
         case ServiceId.hostServ:
             return false;
     }
+}
+
+@("Atheme GroupServ replies and memo fan-out remain private")
+unittest {
+    assert(isSensitiveServiceMessage(ServiceId.groupServ, "INFO !staff"));
+    assert(isSensitiveServiceMessage(ServiceId.groupServ, "SET !staff EMAIL private@example.test"));
+    assert(sensitiveServiceLine("CS WHY #private alice", ServicesConfig.init));
+    assert(!isSensitiveServiceMessage(ServiceId.groupServ, "HELP"));
+    assert(isSensitiveServiceMessage(ServiceId.memoServ, "SENDGROUP !staff Unread team memo"));
+    assert(isSensitiveServiceMessage(ServiceId.memoServ, "SENDOPS #staff Unread ops memo"));
 }
 
 /// `s` with IRC formatting removed (bold, colour `\x03[N[N]][,N[N]]`, hex
@@ -262,6 +278,8 @@ private bool sensitiveLineOne(string line, const ServicesConfig cfg) @safe pure 
             return isSensitiveServiceMessage(ServiceId.chanServ, trailing(rest));
         case "BS": case "BOTSERV":
             return isSensitiveServiceMessage(ServiceId.botServ, trailing(rest));
+        case "GROUPSERV":
+            return isSensitiveServiceMessage(ServiceId.groupServ, trailing(rest));
         case "IDENTIFY": case "ID": case "LOGIN":
             // ircd aliases straight to NickServ (`IDENTIFY <pass>`, the
             // managed InspIRCd `ID <pass>` → SQUERY NickServ :IDENTIFY).
