@@ -41,6 +41,11 @@ local function activeLimits(rule)
   end
   return active
 end
+-- A synthetic login can pause the whole network. Give it a month of
+-- quiet after a refusal, even when no single IP could be identified.
+local function recentRefusal(rule)
+  return rule.blockedUntilMs > 0 and rule.blockedUntilMs + 30*86400000 > now
+end
 `;
 
 // Claim only after looking at *all* leases, including pending registrations.
@@ -63,14 +68,16 @@ if op == 'release' then
 end
 local raw = redis.call('HGET',KEYS[2],network)
 local rule = raw and cjson.decode(raw) or {blockedUntilMs=0,learnedUntilMs=0,limit=0}
-local learned = rule.learnedUntilMs > now
 local limits = activeLimits(rule)
+if id == 'probe' and op ~= 'refuse' and (recentRefusal(rule) or next(limits)) then return 'blocked' end
 for exit,l in pairs(limits) do
   if same(exit,route) then cap = math.min(cap,l.limit) end
 end
 if op == 'check' then
   if not ours or cjson.decode(previous).expires <= now then return 'lost' end
   if rule.blockedUntilMs > now then return 'blocked' end
+  -- A holder socket can be adopted between reservation and NICK/USER.
+  if id == 'probe' and redis.call('HLEN',KEYS[1]) > 1 then return 'full' end
   return 'ok'
 end
 local used, others, duplicate, probing = 0,0,false,false
@@ -110,7 +117,7 @@ end
 if rule.blockedUntilMs > now then return 'blocked' end
 if duplicate then return 'duplicate' end
 if cap == 0 then return 'banned' end
-if probing or used >= cap or (id == 'probe' and (used > 0 or learned)) then return 'full' end
+if probing or used >= cap or (id == 'probe' and redis.call('HLEN',KEYS[1]) > 0) then return 'full' end
 return put()
 `;
 
@@ -156,8 +163,8 @@ long recordRefusal(RedisStorage redis, const ref ConnectionLease lease, string t
     return duration;
 }
 
-/// An empty token means skip, not a failed probe. No probe may take a user's
-/// last place; an admitted probe holds the network exclusively against dials.
+/// An empty token means skip, not a failed probe. A test login requires
+/// an idle network, not just an idle exit, and no recent refusal.
 ConnectionLease reserveProbe(RedisStorage redis, string host, string exit) {
     const network = ircNetworkOf(host);
     if (!network.length || protectedNetwork(network) || !exit.length) return ConnectionLease.init;
@@ -184,10 +191,10 @@ local active = {}
 for i=1,#rules,2 do
   local r=cjson.decode(rules[i+1])
   r.limits = activeLimits(r)
-  if r.blockedUntilMs <= now and not next(r.limits) then
-    redis.call('HDEL',KEYS[1],rules[i])
-  else
+  if r.blockedUntilMs > now or next(r.limits) then
     active[rules[i]] = r
+  elseif not recentRefusal(r) then
+    redis.call('HDEL',KEYS[1],rules[i])
   end
 end
 return cjson.encode(active)

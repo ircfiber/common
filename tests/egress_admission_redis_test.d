@@ -397,7 +397,13 @@ void connectionBudgets(RedisStorage store) {
     auto first = ConnectionLease(network, "direct", "first");
     check(probe.token.length && claimConnection(store, first, 3) == "full",
         "a probe consumes admission before the dial");
+    auto adopted = ConnectionLease(network, "fi-hel", "survivor");
+    check(claimConnection(store, adopted, 3, true) == "ok" && !stillAdmitted(store, probe),
+        "an adopted user socket on another exit stops a reserved probe before registration");
     releaseConnection(store, probe);
+    check(!reserveProbe(store, "eu." ~ network, "nordvpn").token.length && stillAdmitted(store, adopted),
+        "an idle exit cannot be probed while the network has a user on another server");
+    releaseConnection(store, adopted);
     enum N = 40;
     RedisStorage[N] clients;
     ConnectionLease[N] leases;
@@ -446,6 +452,31 @@ void connectionBudgets(RedisStorage store) {
     check(recordRefusal(store, first, "G-lined: Automatically banned for excessive connections", 3)
         == 86_400_000, "a real block uses the full day");
     check(!stillAdmitted(store, winners[0]), "a queued registration re-checks the block");
+
+    // An address-less ban from a sweep used to vanish at the next heartbeat,
+    // just in time for tomorrow's sweep to lock real users out for another day.
+    db.del(RedisKeys.connectionLeases(network));
+    db.hdel(RedisKeys.connectionHolds(), network);
+    probe = reserveProbe(store, host, "nordvpn");
+    check(probe.token.length && stillAdmitted(store, probe), "an idle network allows a probe");
+    recordRefusal(store, probe, "ERROR :Closing link: [Z-Lined: listed in DroneBL]", 3);
+    releaseConnection(store, probe);
+    check(claimConnection(store, other, 3) == "blocked", "a probe refusal still stops real registrations");
+    rule = refreshConnectionLeases(store, null)[network];
+    const until = rule["blockedUntilMs"].get!long;
+    rule["blockedUntilMs"] = Json(until - 2L * 86_400_000);
+    db.hset(RedisKeys.connectionHolds(), network, rule.toString());
+    check(!refreshConnectionLeases(afterRestart, null).length
+        && !reserveProbe(afterRestart, host, "nordvpn").token.length
+        && !reserveProbe(afterRestart, "eu." ~ network, "fi-hel").token.length,
+        "after the pause the network is not reported blocked, but no exit can renew it with a probe");
+    check(claimConnection(afterRestart, other, 3) == "ok", "the longer probe cooldown never extends a user's wait");
+    releaseConnection(afterRestart, other);
+    rule["blockedUntilMs"] = Json(until - 32L * 86_400_000);
+    db.hset(RedisKeys.connectionHolds(), network, rule.toString());
+    refreshConnectionLeases(store, null);
+    check(!db.hget(RedisKeys.connectionHolds(), network).length && reserveProbe(store, host, "nordvpn").token.length,
+        "after a month of quiet the guard is collected and probing resumes");
 }
 
 /// An exit's IPv4 and IPv6 address each have their own places and limits.
