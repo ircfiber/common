@@ -41,6 +41,12 @@ private struct EvidenceBudget {
     HistoryReadBatch visibility;
     MonoTime deadline;
     size_t evidenceBytes;
+    private long legacyFloor;
+    long oldest() {
+        if (!legacyFloor && !visibility.active())
+            legacyFloor = Clock.currTime().toUnixTime!long * 1000 - cast(long) messageRetentionDays() * 86_400_000;
+        return legacyFloor;
+    }
     // Per-operation server time limit. Interactive reads stay at two seconds;
     // the background worker raises it for cold production archives.
     long opCapMs = 2_000;
@@ -250,7 +256,7 @@ final class MessageSearchRepository {
         foreach (scope_, names; aliases)
             foreach (name; names) addWorkerAlias(probe, seenProbe, scope_, name);
         foreach (doc; readWorkerAliases(probe, true, budget)) {
-            auto row = checkedRow(doc);
+            auto row = checkedEvidence(doc, budget);
             if (row.classification.kind != SearchKind.edit
                     && row.classification.kind != SearchKind.redact)
                 fail(MessageSearchEvidenceFailure.unclassified);
@@ -322,7 +328,7 @@ final class MessageSearchRepository {
             if (evidence.length > maxEvidence) fail(MessageSearchEvidenceFailure.limitExceeded);
         }
         foreach (doc; readWorkerAliases(baseAliases, true, budget)) {
-            auto row = checkedRow(doc);
+            auto row = checkedEvidence(doc, budget);
             if (row.classification.kind != SearchKind.edit
                     && row.classification.kind != SearchKind.redact)
                 fail(MessageSearchEvidenceFailure.unclassified);
@@ -395,8 +401,7 @@ final class MessageSearchRepository {
         auto marks = new size_t[rows.length];
         SearchResolution[] result;
         result.reserve(bases.length);
-        const oldest = Clock.currTime().toUnixTime!long * 1000
-            - cast(long) messageRetentionDays() * 86_400_000;
+        const oldest = budget.oldest();
         foreach (i, base; bases) {
             budget.remainingMs();
             size_t count;
@@ -526,6 +531,20 @@ final class MessageSearchRepository {
             && visibility.network(stringField(doc, "networkId")).allows(time.get!long, false);
     }
 
+    /// Controls remain ordering and deletion evidence even when private or
+    /// expired. A non-displayable latest edit hides its base rather than
+    /// exposing that edit or resurrecting text the author replaced.
+    private SearchRow checkedEvidence(Bson doc, ref EvidenceBudget budget) {
+        auto row = checkedRow(doc);
+        if (row.classification.kind == SearchKind.edit &&
+                (!sourceVisible(doc, budget.visibility) ||
+                 (!budget.visibility.active() && row.t <= budget.oldest()))) {
+            row.classification.displayable = false;
+            row.classification.text = "";
+        }
+        return row;
+    }
+
     private SearchResolution[] resolveDocuments(Bson[] docs, MessageSearchScope[] scopes,
             ref EvidenceBudget budget) {
         SearchRow[] bases;
@@ -547,15 +566,14 @@ final class MessageSearchRepository {
         foreach (doc; evidenceDocs) {
             if (!sourceOwned(doc, budget.visibility))
                 fail(MessageSearchEvidenceFailure.unclassified);
-            auto row = checkedRow(doc);
+            auto row = checkedEvidence(doc, budget);
             if (row.rowId.length)
                 evidence[MessageSearchScope(row.networkId, row.channel)] ~= row;
         }
         const suppressed = readSuppressions(bases, serverIds, budget);
         SearchResolution[] result;
         result.reserve(bases.length);
-        const oldest = Clock.currTime().toUnixTime!long * 1000
-            - cast(long) messageRetentionDays() * 86_400_000;
+        const oldest = budget.oldest();
         foreach (base; bases) {
             budget.remainingMs();
             auto related = MessageSearchScope(base.networkId, base.channel) in evidence;

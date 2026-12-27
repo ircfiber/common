@@ -3,6 +3,31 @@ module ircfiber.models.irc_event;
 import std.datetime;
 import vibe.data.json;
 
+/// Client-only hint, never proof of the sender or of access to a run.
+/// Keep identifiers as decimal strings even above the JSON safe integer range.
+bool validAgentRunTag(string value, string command) @safe pure nothrow @nogc {
+    import std.string : indexOf;
+    static bool decimal(string s) @safe pure nothrow @nogc {
+        if (!s.length || s.length > 20 || s[0] == '0') return false;
+        foreach (char c; s) if (c < '0' || c > '9') return false;
+        return true;
+    }
+
+    if (!value.length || value.length > 64) return false;
+    const slash = value.indexOf('/');
+    if (slash <= 0 || !decimal(value[0 .. slash])) return false;
+    const part = value[slash + 1 .. $];
+    if (command == "TAGMSG")
+        return part.length > 5 && part[0 .. 5] == "step/"
+            && (part[5 .. $] == "0" || decimal(part[5 .. $]));
+    if (command != "PRIVMSG" && command != "NOTICE") return false;
+    if (part.length > 4 && part[0 .. 4] == "ask/") return decimal(part[4 .. $]);
+    if (!part.length || part == "ask" || part == "step" || part[0] < 'a' || part[0] > 'z') return false;
+    foreach (char c; part)
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '_') return false;
+    return true;
+}
+
 /// Raw IRC event
 struct IRCRawEvent {
     /// The network name
@@ -176,8 +201,16 @@ struct IRCRawEvent {
         // already carries the full tag map; this covers the realtime
         // compact path only. Tag name keeps its `+` prefix verbatim
         // from the wire (see parser.d tag loop).
-        auto typingTag = getTag("+typing");
-        if (typingTag.length) j["typing"] = Json(typingTag);
+        if (command == "TAGMSG") {
+            const typingTag = getTag("+typing");
+            if (typingTag.length) j["typing"] = Json(typingTag);
+        }
+        // Do not parse the tag map again on ordinary chat.
+        import std.algorithm : canFind;
+        if (tagsJson.canFind("ircfiber.com")) {
+            const run = getTag("+ircfiber.com/run");
+            if (validAgentRunTag(run, command)) j["ar"] = Json(run);
+        }
         // IRCv3 replies and reactions: the msgid a PRIVMSG answers
         // (ratified `+reply`, `+draft/reply` from pre-ratification
         // clients), and on a TAGMSG the emoji added to or removed from
