@@ -90,6 +90,13 @@ struct ModerationMaskParams {
 }
 struct ModerationKickParams { string channel; ModerationOperation operation; string targetNick; string reason; }
 struct ModerationRankParams { string channel; ModerationOperation operation; string targetNick; ModerationRank rank; }
+struct ModerationModeChangeParams { string channel; ModerationOperation operation; string targetNick; string modeChange; }
+
+bool validModerationModeChange(string change) pure nothrow @safe @nogc {
+    return change.length == 2 && (change[0] == '+' || change[0] == '-')
+        && (change[1] == 'o' || change[1] == 'h' || change[1] == 'v');
+}
+
 /// Only the gateway's existing expiry journal sets gatewayExpiry. Its exact
 /// live-mode receipts must not be reinterpreted as native Atheme quiets.
 struct ModerationListParams { string channel; string mask; bool gatewayExpiry; }
@@ -691,7 +698,12 @@ private Json moderationApplyParams(Json j) {
             moderationReason(result["reason"].get!string);
             return result;
         }
-        case ModerationOperation.rank: return decode!ModerationRankParams(j);
+        case ModerationOperation.rank: {
+            if (j["modeChange"].type == Json.Type.undefined) return decode!ModerationRankParams(j);
+            auto result = decode!ModerationModeChangeParams(j);
+            enforce(validModerationModeChange(result["modeChange"].get!string), "Invalid moderation mode change");
+            return result;
+        }
         case ModerationOperation.unban: throw new Exception("Remove one listed ban entry instead");
     }
 }
@@ -992,6 +1004,14 @@ private string optionalString(Json j, string key) {
     accepted(apply, `{"channel":"#c","operation":"mute","targetNick":"bob","subject":"account","durationSec":0,"nativeAtheme":true}`);
     accepted(apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
     accepted(apply, `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"none"}`);
+    enum rankTarget = `{"channel":"#c","operation":"rank","targetNick":"bob"`;
+    foreach (change; ["+o", "-o", "+h", "-h", "+v", "-v"])
+        accepted(apply, rankTarget ~ `,"modeChange":"` ~ change ~ `"}`);
+    foreach (invalid; [`"+q"`, `"+ov"`, `"v"`, `" +v"`, `"-O"`, `null`, `1`, `true`])
+        refused(apply, rankTarget ~ `,"modeChange":` ~ invalid ~ `}`);
+    refused(apply, rankTarget ~ `}`);
+    refused(apply, rankTarget ~ `,"rank":"none","modeChange":"+v"}`);
+    refused(apply, rankTarget ~ `,"rank":"o","modeChange":null}`);
     foreach (text; [
             // Neither a missing duration nor subject may fall back to a default.
             `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account"}`,
