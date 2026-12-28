@@ -616,7 +616,10 @@ final class MessageSearchRepository {
             filter = budget.visibility.network(center.networkId).filter(filter);
             auto order = Bson.emptyObject;
             foreach (key; ["t", "eid", "_id"]) order[key] = Bson(older ? -1 : 1);
-            auto docs = read(filter, maxBatch, budget, order);
+            // MessageRepository's history index serves both directions. With the
+            // tuple and visibility ORs, Mongo can exhaust maxTimeMS choosing a plan.
+            auto docs = read(filter, maxBatch, budget, order,
+                "networkId_1_channel_1_t_-1_eid_-1__id_-1_serverId_1");
             if (!docs.length) break;
             scanned += docs.length;
             if (scanned > maxContextScan) fail(MessageSearchEvidenceFailure.limitExceeded);
