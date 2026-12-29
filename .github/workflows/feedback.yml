@@ -1,0 +1,12 @@
+name: Pull request feedback
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  feedback:
+    uses: ircfiber/.github/.github/workflows/pr-assistant.yml@6ef7ccee6488e58c7dcd99057d603e362c94ddf7
