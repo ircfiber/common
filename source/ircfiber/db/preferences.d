@@ -562,9 +562,25 @@ HubFolder[] sanitizeHubFolders(Json input) {
 /// Hub controls the user can move between the web hub rail and the sidebar
 /// footer: Home, Friends & DMs, Activity, the account-menu gear, Voice rooms
 /// and the Community fund.
-immutable string[] HUB_SLOTS = ["home", "dms", "activity", "settings", "voice", "fund"];
+immutable string[] HUB_SLOTS = ["home", "dms", "activity", "agentbot", "settings", "voice", "fund"];
 /// Most controls the sidebar footer holds (beside the hub toggle).
 enum HUB_FOOTER_MAX = 4;
+
+/// Older clients discard slots they cannot render. Keep the saved position
+/// until a client that supports the destination explicitly moves or resets it.
+string[] mergeLegacyHubSlot(const(string)[] previous, string[] incoming, bool footer, bool reset = false) {
+    import std.algorithm : canFind, min;
+    if (incoming.canFind("agentbot")) return incoming;
+    foreach (i, slot; previous) {
+        if (slot != "agentbot") continue;
+        if (reset)
+            incoming = footer ? ["fund"] : ["home", "dms", "activity", "fund", "settings", "voice"];
+        auto at = min(i, incoming.length);
+        auto merged = incoming[0 .. at] ~ ["agentbot"] ~ incoming[at .. $];
+        return footer && merged.length > HUB_FOOTER_MAX ? merged[0 .. HUB_FOOTER_MAX] : merged;
+    }
+    return incoming;
+}
 
 /// Validates a client-supplied sidebar-footer layout: known `HUB_SLOTS` ids
 /// only, each once, in the client's order, at most `HUB_FOOTER_MAX`. Never throws.
@@ -2592,6 +2608,9 @@ unittest {
     const capped = sanitizeHubFooter(parseJsonString(`["home", "dms", "activity", "settings", "voice", "fund"]`));
     assert(capped == ["home", "dms", "activity", "settings"], "the footer keeps its first HUB_FOOTER_MAX controls");
     assert(sanitizeHubFooter(Json.emptyObject).length == 0);
+    assert(sanitizeHubFooter(parseJsonString(`["agentbot","voice","agentbot"]`)) == ["agentbot", "voice"]);
+    assert(mergeLegacyHubSlot(["fund", "agentbot"], ["home", "voice", "settings", "activity"], true)
+        == ["home", "agentbot", "voice", "settings"]);
 }
 
 @("hubRailOrder round-trips, keeps unset apart from set, and drops unknown or repeated slots")
@@ -2609,6 +2628,8 @@ unittest {
     const clean = sanitizeHubRailOrder(parseJsonString(`["voice", "nope", "voice", 7, "fund"]`));
     assert(clean == ["voice", "fund"]);
     assert(sanitizeHubRailOrder(Json.emptyObject).length == 0);
+    assert(sanitizeHubRailOrder(parseJsonString(`["activity","agentbot","home"]`)) == ["activity", "agentbot", "home"]);
+    assert(mergeLegacyHubSlot(["agentbot", "dms"], ["dms", "home"], false) == ["agentbot", "dms", "home"]);
 }
 
 @("messengerPrefs defaults, round-trips, repairs and validates partial patches")
