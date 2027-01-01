@@ -2312,12 +2312,9 @@ return newPrefVersion`;
     /// cache, and the durable Mongo document. Callers that only DEL the
     /// Redis key would see the prefs resurrected by `load()`'s fallback.
     void deleteForUser(UUID userId) {
-        try
-            redis.del(RedisKeys.userPreferences(userId.toString()));
-        catch (Exception e)
-            logWarn("prefs: redis del failed for %s: %s", userId, e.msg);
         cache_.remove(userId);
         deletePrefsDoc(userId.toString());
+        redis.getDb().del(RedisKeys.userPreferences(userId.toString()));
     }
 
     /// Drops this process's cached copy of a user's preferences, so the next

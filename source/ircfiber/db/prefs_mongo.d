@@ -142,29 +142,18 @@ void savePrefsDoc(string userId, Json blob, long prefVersion) @trusted {
     }
 }
 
-/// Erases the durable copy. Never throws.
+/// Keep the owner available for retry if any durable copy or private
+/// bouncer record cannot be erased. Redis-only fixtures have no DB.
 void deletePrefsDoc(string userId) @trusted {
+    import ircfiber.db.bnc_setups : deleteOwnerBncSetups;
     if (!AppMongoConnection.isConnected()) return;
-    try {
-        auto coll = AppMongoConnection.getDb()[PREFS_COLLECTION];
-        coll.deleteOne(Bson(["_id": Bson(userId)]));
-        AppMongoConnection.getDb()["bnc_private_notes"].deleteOne(Bson(["_id": Bson(userId)]));
-        import ircfiber.db.bnc_setups : deleteOwnerBncSetups;
-        try deleteOwnerBncSetups(userId);
-        catch (Exception) logWarn("prefs_mongo: private module setup cleanup unavailable");
-        // Per-device BNC views are keyed by immutable owner id (see
-        // site/backend/.../bnc/device_views.d for the shared contract);
-        // account deletion drops every remaining row. App installs live in
-        // the prefs blob, never here, so this never migrates or merges them.
-        AppMongoConnection.getDb()["bnc_device_views"].deleteMany(Bson(["owner": Bson(userId)]));
-        // Sealed outbound client-certificate rows plus the parent-owned BNC
-        // login (certauth) bindings keyed by the same `owner` user-UUID
-        // string field. Both generations die with the account.
-        try deleteOwnerCertificates(userId);
-        catch (Exception e) logWarn("prefs_mongo certificate cleanup unavailable: %s", e.msg);
-    } catch (Exception e) {
-        logWarn("prefs_mongo: delete failed for %s: %s", userId, e.msg);
-    }
+    auto db = AppMongoConnection.getDb();
+    auto id = Bson(["_id": Bson(userId)]);
+    db[PREFS_COLLECTION].deleteOne(id);
+    db["bnc_private_notes"].deleteOne(id);
+    deleteOwnerBncSetups(userId);
+    db["bnc_device_views"].deleteMany(Bson(["owner": Bson(userId)]));
+    deleteOwnerCertificates(userId);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
