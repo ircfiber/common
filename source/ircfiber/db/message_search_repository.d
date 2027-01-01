@@ -362,10 +362,7 @@ final class MessageSearchRepository {
         Bson[] clauses;
         foreach (scope_, names; aliases) {
             if (!names.length) continue;
-            auto filter = exactScopeFilter(scope_);
-            filter[mutations ? "searchTarget" : "searchAliases"] =
-                Bson(["$in": serializeToBson(names), "$exists": Bson(true)]);
-            clauses ~= filter;
+            clauses ~= searchAliasClause(scope_.networkId, scope_.channel, names, mutations);
         }
         if (!clauses.length) return null;
         return read(Bson(["$or": Bson(clauses)]), maxEvidence, budget, Bson.init,
@@ -702,10 +699,6 @@ private MessageSearchScope[] normalizedScopes(MessageSearchScope[] scopes) {
         if (!result.canFind(scope_)) result ~= scope_;
     }
     return result;
-}
-
-private Bson exactScopeFilter(MessageSearchScope scope_) {
-    return Bson(["networkId": Bson(scope_.networkId), "channel": Bson(scope_.channel)]);
 }
 
 private Bson scopeFilter(MessageSearchScope[] scopes) {
