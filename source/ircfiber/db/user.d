@@ -15,9 +15,16 @@ import ircfiber.db.history_retention : provisionHistoryPolicy;
 final class UserRepository {
     private MongoCollection collection;
 
+    /// For read-only previews that must never issue DDL.
+    static UserRepository readOnly() {
+        return new UserRepository(AppMongoConnection.getDb()["users"]);
+    }
+
+    private this(MongoCollection users) { collection = users; }
+
     /// Creates a new user repository.
     this() {
-        collection = AppMongoConnection.getDb()["users"];
+        this(AppMongoConnection.getDb()["users"]);
         ensureIndexes();
     }
 
