@@ -10,6 +10,9 @@ import vibe.data.json : Json, parseJson, parseJsonString;
 import vibe.db.redis.redis : RedisDatabase;
 
 import ircfiber.irc.server : ConnectionServer, NetworkAssignment;
+import ircfiber.irc.config_observation : EngineSettings, EngineOverride, ConfigObservation,
+    FleetRecord, FleetMutation, InvalidFleetRecord, readFleetRecord, fleetMarkerKey,
+    overrideFingerprint, policyFingerprint, FLEET_MUTATION_LUA;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.storage.redis : RedisStorage;
 import ircfiber.db.network : NetworkRepository;
@@ -36,14 +39,8 @@ struct HostConnectionSummary {
     int[string] serverConns;
 }
 
-/// Engine configuration override for admin UI
-struct EngineConfigOverride {
-    /// Admin routing priority (higher = preferred).
-    int priority;
-    /// Admin max connections per IRC host (0 = unlimited).
-    int maxConnections;
-    /// Admin flag: only assign when no other healthy server exists.
-    bool fallbackOnly;
+class FleetConflictException : Exception {
+    this() { super("Configuration changed before it was applied"); }
 }
 
 /// How long (ms) an engine that detached from its IRC sessions for a hot
@@ -120,13 +117,15 @@ local kind = redis.call('TYPE', KEYS[4]).ok
 if kind ~= 'none' and kind ~= 'set' then return {'changed'} end
 if (redis.call('HGET', KEYS[2], 'data') or '') ~= ARGV[1] then return {'changed'} end
 redis.call('HSET', KEYS[2], 'data', ARGV[2], 'lastHeartbeat', ARGV[3], 'isHealthy', 'true')
+redis.call('HSET', KEYS[2], 'configInstanceId', ARGV[5])
 redis.call('HDEL', KEYS[2], 'draining', 'hotswapAt')
 redis.call('DEL', KEYS[3])
 redis.call('SADD', KEYS[4], ARGV[4])
 return {'registered'}
 LUA", [NETWORK_WRITE_EXCLUSION_KEY, key, RedisKeys.draining(server.serverId), RedisKeys.serverList(),
                  "irc:holder:maintenance:active:" ~ server.serverId],
-                [previous, server.toJson().toString(), server.lastHeartbeat.to!string, server.serverId]);
+                [previous, server.toJson().toString(), server.lastHeartbeat.to!string, server.serverId,
+                 server.configObservation.instanceId]);
             if (!result.empty && result.front == "registered") return;
             if (!result.empty && result.front == "maintenance") throw new NetworkWriteUnavailableException();
         } catch (NetworkWriteUnavailableException e) {
@@ -266,6 +265,7 @@ LUA";
         auto reply = db.eval!string(SYNC_SERVER_SCRIPT, [RedisKeys.server(serverId)], [data, "check"]);
         if (reply.empty) throw new Exception("Missing server-state acknowledgement");
         if (reply.front == "1") return; // runtime-only snapshot, unchanged placement
+        if (reply.front == "superseded") throw new FleetConflictException();
         runNetworkWrite!void(redis, (ref NetworkWriter writer) {
             syncServerState(serverId, server, writer);
         });
@@ -273,13 +273,15 @@ LUA";
 
     void syncServerState(string serverId, ref ConnectionServer server, ref NetworkWriter writer) {
         const data = server.toJson().toString();
-        runNetworkRedisMutation!void(writer, (RedisDatabase actualDb) {
+        const status = runNetworkRedisMutation!string(writer, (RedisDatabase actualDb) {
             auto reply = actualDb.eval!string(SYNC_SERVER_SCRIPT,
                 [RedisKeys.server(serverId)], [data, "write"]);
             if (reply.empty) throw new Exception("Missing server-state acknowledgement");
-            if (reply.front == "maintenance") throw new NetworkWriteUnavailableException();
-            if (reply.front != "1") throw new Exception("Unconfirmed server-state write");
+            return reply.front.idup;
         });
+        if (status == "maintenance") throw new NetworkWriteUnavailableException();
+        if (status == "superseded") throw new FleetConflictException();
+        if (status != "1") throw new Exception("Unconfirmed server-state write");
     }
 
     // Full heartbeat snapshots may update runtime telemetry freely. A changed
@@ -288,6 +290,9 @@ LUA";
 local raw = redis.call('HGET', KEYS[1], 'data')
 local old = raw and cjson.decode(raw) or {}
 local proposed = cjson.decode(ARGV[1])
+local instance = redis.call('HGET', KEYS[1], 'configInstanceId')
+if instance and instance ~= '' and (type(proposed.configObservation) ~= 'table'
+    or proposed.configObservation.instanceId ~= instance) then return 'superseded' end
 local same = raw ~= false
 for _, field in ipairs({'serverId','priority','maxConnections','fallbackOnly','bindAddress','port',
     'routingPolicyVersion','zncStatusConfigVersion','zncHostedConfigVersion','certIdentityVersion','supportedRoutes','ipv6Prefix','draining'}) do
@@ -296,6 +301,9 @@ end
 if not same then
   if ARGV[2] == 'check' then return 'changed' end
   if redis.call('EXISTS', 'irc:holder:maintenance:write-exclusion') ~= 0 then return 'maintenance' end
+end
+if not instance and type(proposed.configObservation) == 'table' then
+  redis.call('HSET', KEYS[1], 'configInstanceId', proposed.configObservation.instanceId)
 end
 redis.call('HSET', KEYS[1], 'data', ARGV[1])
 return '1'
@@ -507,16 +515,19 @@ LUA";
         // admin/worker/claim callers omit it to use canonical saved context.
         ctx.host = host.length ? canonicalHost(host) : savedHost;
         ctx.existingHostSlot = savedHost.length != 0 && ctx.host == savedHost;
-        ctx.assignments = redis.hgetAll(RedisKeys.networkAssignments());
         UUID[] ids;
-        foreach (id, owner; ctx.assignments) {
-            if (!id.length || !owner.length) continue;
+        // An incomplete load table can select a different winner. Consume
+        // the same strict Redis reader as the canonical status view, keeping
+        // every raw field for the assignment CAS (including legacy rows).
+        eachAssignment((string id, string owner) {
+            ctx.assignments[id] = owner;
+            if (!id.length || !owner.length) return;
             ctx.loads[owner]++;
             if (ctx.host.length) {
                 try { ids ~= parseUUID(id[]); }
                 catch (Exception) {}
             }
-        }
+        });
         if (ids.length) {
             foreach (row; repo.findByIdsWithUsers(ids)) {
                 if (canonicalHost(row.config.host) != ctx.host) continue;
@@ -567,19 +578,11 @@ LUA";
 
     /// Tier capability precedes fallback-only, priority, total canonical load,
     /// and finally server ID. There is no registered-but-unhealthy fallback.
-    ConnectionServer selectRoutingServer(const EffectiveRoutingPolicy effective,
-                                        string excludeServerId = "", string networkId = "",
-                                        string host = "", NetworkRepository contextRepo = null) {
-        if (!effective.available || !effective.order.length) return ConnectionServer.init;
-        auto ctx = capacityContext(networkId, host, contextRepo);
+    private struct Selection {
         ConnectionServer best;
         size_t bestTier = size_t.max;
         size_t bestLoad;
-        foreach (server; getAllServers()) {
-            if (server.serverId == excludeServerId || !eligible(server, effective, ctx)) continue;
-            const tier = routingTier(server, effective);
-            const count = server.serverId in ctx.loads;
-            const load = count is null ? 0 : *count;
+        void consider(ConnectionServer server, size_t tier, size_t load) {
             const better = !best.serverId.length || tier < bestTier
                 || (tier == bestTier && (
                     (best.fallbackOnly && !server.fallbackOnly)
@@ -589,7 +592,56 @@ LUA";
                             load < bestLoad || (load == bestLoad && server.serverId < best.serverId)))))));
             if (better) { best = server; bestTier = tier; bestLoad = load; }
         }
-        return best;
+    }
+
+    // Evaluate both orders over precisely the same eligibility decisions,
+    // assignment counts and host capacity. No move or lease is requested.
+    private Selection[2] placementChoices(const EffectiveRoutingPolicy effective,
+            ref const CapacityContext ctx, string excludeServerId, string engineId = "",
+            int alternatePriority = 0, bool alternateFallback = false,
+            string requiredMarker = "", int requiredPriority = 0, bool requiredFallback = false) {
+        Selection[2] result;
+        bool acknowledged = !requiredMarker.length;
+        foreach (server; getAllServers()) {
+            if (requiredMarker.length && server.serverId == engineId) {
+                const report = server.configObservation;
+                const now = Clock.currTime.toUnixTime!long * 1000;
+                acknowledged = report.schema == 1 && report.overrideState == "valid"
+                    && report.overrideMarker == requiredMarker && server.priority == requiredPriority
+                    && server.fallbackOnly == requiredFallback && report.actual == server.placement()
+                    && report.policyReadState == "valid" && report.policyRevision == effective.revision
+                    && report.observedAtMs > now - 60_000 && report.observedAtMs <= now + 5_000
+                    && !server.hotswapAt;
+            }
+            if (server.serverId == excludeServerId || !eligible(server, effective, ctx)) continue;
+            const tier = routingTier(server, effective);
+            const count = server.serverId in ctx.loads;
+            const load = count is null ? 0 : *count;
+            result[0].consider(server, tier, load);
+            if (!engineId.length) continue;
+            if (server.serverId == engineId) {
+                server.priority = alternatePriority;
+                server.fallbackOnly = alternateFallback;
+            }
+            result[1].consider(server, tier, load);
+        }
+        return acknowledged ? result : typeof(result).init;
+    }
+
+    ConnectionServer selectRoutingServer(const EffectiveRoutingPolicy effective,
+                                        string excludeServerId = "", string networkId = "",
+                                        string host = "", NetworkRepository contextRepo = null) {
+        if (!effective.available || !effective.order.length) return ConnectionServer.init;
+        auto ctx = capacityContext(networkId, host, contextRepo);
+        return placementChoices(effective, ctx, excludeServerId)[0].best;
+    }
+
+    bool placementChanged(const EffectiveRoutingPolicy effective, string host, string engineId,
+                          int newPriority, bool newFallback) {
+        if (!effective.available || !effective.order.length || !host.length || !engineId.length) return false;
+        auto ctx = capacityContext("", host, NetworkRepository.readOnly(redis));
+        auto choices = placementChoices(effective, ctx, "", engineId, newPriority, newFallback);
+        return choices[0].best.serverId != choices[1].best.serverId;
     }
 
     /// New provisioning, or local recovery with actual client/holder evidence,
@@ -611,7 +663,9 @@ LUA";
         return owner;
     }
 
-    string claimNetwork(string networkId, string targetServerId, ref NetworkWriter writer) {
+    string claimNetwork(string networkId, string targetServerId, ref NetworkWriter writer,
+                        bool automaticPlacement = false) {
+        import ircfiber.irc.config_evidence : EvidenceWatch, activeEvidence, placementEvidence;
         if (!networkId.length || !targetServerId.length) return "";
         auto repo = new NetworkRepository(redis, writer);
         // A heartbeat rewrites `data` while capacity is being read. Retry only
@@ -638,6 +692,22 @@ LUA";
             const current = networkId in ctx.assignments;
             if (current !is null && (*current).length) return *current;
             if (!eligible(server, effective, ctx)) return "";
+            EvidenceWatch watch;
+            string previousWinner;
+            if (automaticPlacement && cfg.routing.valid && cfg.routing.inherit &&
+                !cfg.routing.preferredExit.length) {
+                watch = activeEvidence(redis);
+                if (watch.engineId.length) try {
+                    const choices = placementChoices(effective, ctx, "", watch.engineId,
+                        watch.oldPriority, watch.oldFallback, watch.id, watch.newPriority, watch.newFallback);
+                    const winner = choices[0].best;
+                    if (winner.serverId == targetServerId && winner.placement() == server.placement() &&
+                        winner.configObservation.instanceId == server.configObservation.instanceId &&
+                        winner.configObservation.schema == 1 && !winner.hotswapAt &&
+                        !choices[1].best.hotswapAt)
+                        previousWinner = choices[1].best.serverId;
+                } catch (Exception) { /* Telemetry cannot block a claim. */ }
+            }
             string[] args = [networkId, targetServerId, policyRaw, targetRaw,
                 NETWORK_ROUTING_LEASE_TTL_SECONDS.to!string, RedisKeys.serverAssignments("")];
             foreach (id, owner; ctx.assignments) { args ~= id; args ~= owner; }
@@ -654,6 +724,12 @@ LUA";
             const result = reply[0];
             if (result == "conflict") continue;
             if (result == "maintenance") throw new NetworkWriteUnavailableException();
+            if (result == "claimed") {
+                if (previousWinner.length)
+                    placementEvidence(redis, watch, networkId, cfg,
+                        previousWinner, targetServerId, effective.revision);
+                return targetServerId;
+            }
             if (result != "owner") return "";
             return reply.length < 2 ? "" : reply[1];
         }
@@ -745,7 +821,7 @@ if redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2]) ~= 1 then
   return {'denied'}
 end
 redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[5])
-return {'owner', ARGV[2]}
+return {'claimed', ARGV[2]}
 LUA";
 
     /**
@@ -1098,41 +1174,102 @@ LUA", [RedisKeys.server(server.serverId)],
         }
     }
 
-    /**
-     * Set per-host max connections (stored in Redis).
-     * Used by admin UI to control routing capacity.
-     */
+    /// Host-summary reference, not an enforced placement limit.
+    FleetRecord readHostCap() {
+        auto record = readFleetRecord(db, RedisKeys.routingConfig());
+        hostCapValue(record);
+        return record;
+    }
+
+    static int hostCapValue(const FleetRecord record) {
+        if (!record.raw.length) return 5;
+        enum prefix = "maxConnsPerHost:";
+        if (record.raw.length > prefix.length && record.raw[0 .. prefix.length] == prefix) {
+            try {
+                const cap = record.raw[prefix.length .. $].to!int;
+                if (cap > 0 && record.raw == prefix ~ cap.to!string) return cap;
+            } catch (Exception) {}
+        }
+        throw new InvalidFleetRecord();
+    }
+
+    int getMaxConnsPerHost() {
+        try return hostCapValue(readHostCap());
+        catch (InvalidFleetRecord) { return 5; }
+    }
+
     void setMaxConnsPerHost(int maxConns) {
         runNetworkWrite!void(redis, (ref NetworkWriter writer) {
             setMaxConnsPerHost(maxConns, writer);
         });
     }
 
-    void setMaxConnsPerHost(int maxConns, ref NetworkWriter writer) {
-        runNetworkRedisMutation!void(writer, (RedisDatabase actualDb) {
-            actualDb.set(RedisKeys.routingConfig(), "maxConnsPerHost:" ~ maxConns.to!string);
-        });
+    void setMaxConnsPerHost(int maxConns, ref NetworkWriter writer,
+                            FleetMutation mutation = FleetMutation.init, bool clear = false) {
+        if (!clear && maxConns < 1) throw new InvalidFleetRecord();
+        if (!mutation.operationId.length) mutation = FleetMutation(readHostCap(), randomUUID().toString());
+        writeFleetRecord(writer, RedisKeys.routingConfig(), "",
+            clear ? "" : "maxConnsPerHost:" ~ maxConns.to!string, mutation);
     }
 
-    /**
-     * Get per-host max connections (from Redis).
-     * Returns 5 if not configured.
-     */
-    int getMaxConnsPerHost() {
-        auto val = db.get(RedisKeys.routingConfig());
-        if (val.length == 0) return 5;
-        auto parts = val.split(":");
-        if (parts.length >= 2) {
-            try {
-                return parts[1].to!int;
-            } catch (Exception) {}
+    /// The raw row and companion marker are read in one Redis turn. Never
+    /// interpret unavailable/corrupt data as a request to clear an override.
+    EngineOverride readEngineOverride(string serverId) {
+        EngineOverride result;
+        try {
+            result.record = readFleetRecord(db, RedisKeys.engineConfig(serverId));
+        } catch (InvalidFleetRecord) { result.state = "invalid"; return result; }
+        catch (Exception) { return result; }
+        if (!result.record.raw.length) {
+            result.state = "absent";
+            result.settings = Json(null);
+        } else try {
+            result.settings = parseJsonString(result.record.raw);
+            EngineSettings.parse(result.settings, true);
+            result.state = "valid";
+        } catch (Exception) {
+            result.state = "invalid";
+            result.settings = Json(null);
+            return result;
         }
-        return 5;
+        result.digest = overrideFingerprint(result.settings);
+        return result;
     }
 
-    /**
-     * Set engine config overrides (stored in Redis).
-     */
+    /// Boot and all subsequent heartbeats use exactly the same merge.
+    /// Only syncServerState/registerServer makes this report observable.
+    void refreshConfig(ref ConnectionServer server) {
+        auto report = ConfigObservation.init;
+        report.schema = 1;
+        if (!server.configObservation.instanceId.length) {
+            report.instanceId = randomUUID().toString();
+            report.bootDefaults = server.placement();
+        } else {
+            report.instanceId = server.configObservation.instanceId;
+            report.bootDefaults = server.configObservation.bootDefaults;
+        }
+        auto row = readEngineOverride(server.serverId);
+        report.overrideState = row.state;
+        if (row.state == "valid" || row.state == "absent") {
+            const settings = row.resolve(report.bootDefaults);
+            server.priority = settings.priority;
+            server.maxConnections = settings.maxConnections;
+            server.fallbackOnly = settings.fallbackOnly;
+            report.overrideMarker = row.record.marker;
+            report.overrideDigest = row.digest;
+        }
+        report.actual = server.placement();
+        try {
+            auto policy = loadRoutingPolicy(db);
+            report.policyDigest = policyFingerprint(policy);
+            report.policyRevision = policy.revision;
+            report.policyReadState = "valid";
+        } catch (Exception) { report.policyReadState = "unavailable"; }
+        const now = Clock.currTime;
+        report.observedAtMs = now.toUnixTime!long * 1000 + now.fracSecs.total!"msecs";
+        server.configObservation = report;
+    }
+
     void setEngineConfig(string serverId, int priority, int maxConns, bool fallbackOnly) {
         runNetworkWrite!void(redis, (ref NetworkWriter writer) {
             setEngineConfig(serverId, priority, maxConns, fallbackOnly, writer);
@@ -1141,42 +1278,59 @@ LUA", [RedisKeys.server(server.serverId)],
 
     void setEngineConfig(string serverId, int priority, int maxConns, bool fallbackOnly,
             ref NetworkWriter writer) {
-        auto key = RedisKeys.engineConfig(serverId);
-        auto config = Json.emptyObject;
-        config["priority"] = Json(priority);
-        config["maxConnections"] = Json(maxConns);
-        config["fallbackOnly"] = Json(fallbackOnly);
-        runNetworkRedisMutation!void(writer, (RedisDatabase actualDb) {
-            actualDb.set(key, config.toString());
+        auto row = readEngineOverride(serverId);
+        if (row.state != "valid" && row.state != "absent") throw new InvalidFleetRecord();
+        const instance = getServer(serverId).configObservation.instanceId;
+        setEngineConfig(serverId, EngineSettings(priority, maxConns, fallbackOnly).toJson(),
+            FleetMutation(row.record, randomUUID().toString(), "", 0, instance), writer);
+    }
+
+    /// A null value is an explicit clear. A partial object is used only
+    /// to restore a validated legacy override, retaining field presence.
+    void setEngineConfig(string serverId, Json settings, FleetMutation mutation,
+                         ref NetworkWriter writer) {
+        if (!serverId.length || !mutation.operationId.length) throw new InvalidFleetRecord();
+        const clear = settings.type == Json.Type.null_;
+        if (!clear) EngineSettings.parse(settings, true);
+        writeFleetRecord(writer, RedisKeys.engineConfig(serverId), serverId,
+            clear ? "" : settings.toString(), mutation);
+    }
+
+    private void writeFleetRecord(ref NetworkWriter writer, string key, string serverId,
+                                  string desired, FleetMutation mutation) {
+        const status = runNetworkRedisMutation!string(writer, (RedisDatabase actualDb) {
+            auto reply = actualDb.eval!string(WRITE_FLEET_SCRIPT,
+                [key, fleetMarkerKey(key), RedisKeys.server(serverId), NETWORK_WRITE_EXCLUSION_KEY],
+                [mutation.expected.raw, mutation.expected.marker, desired, mutation.operationId,
+                 mutation.fence, mutation.deadlineMs.to!string, serverId, mutation.instanceId]);
+            if (reply.empty) throw new Exception("Missing configuration acknowledgement");
+            return reply.front.idup;
         });
+        if (status == "maintenance") throw new NetworkWriteUnavailableException();
+        if (status == "changed") throw new FleetConflictException();
+        if (status != "ok") throw new Exception("Unknown configuration acknowledgement");
     }
 
-    /**
-     * Get engine config overrides from Redis.
-     *
-     * Returns an EngineConfigOverride with fields set to 0/false
-     * if no config has been saved for this server.
-     */
-    EngineConfigOverride getEngineConfig(string serverId) {
-        auto key = RedisKeys.engineConfig(serverId);
-        auto raw = db.get(key);
-        if (raw.length == 0) return EngineConfigOverride.init;
-
-        try {
-            auto j = parseJson(raw);
-            EngineConfigOverride cfg;
-            if (j["priority"].type != Json.Type.undefined)
-                cfg.priority = j["priority"].get!int;
-            if (j["maxConnections"].type != Json.Type.undefined)
-                cfg.maxConnections = j["maxConnections"].get!int;
-            if (j["fallbackOnly"].type != Json.Type.undefined)
-                cfg.fallbackOnly = j["fallbackOnly"].get!bool;
-            return cfg;
-        } catch (Exception e) {
-            logWarn("Failed to parse engine config for %s: %s", serverId, e.msg);
-            return EngineConfigOverride.init;
-        }
-    }
+    private enum WRITE_FLEET_SCRIPT = FLEET_MUTATION_LUA ~ q"LUA
+if redis.call('EXISTS', KEYS[4]) ~= 0 then return 'maintenance' end
+local current, marker = redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])
+if current == '' or marker == '' or (current or '') ~= ARGV[1] or (marker or '') ~= ARGV[2] then
+  return 'changed'
+end
+if ARGV[7] ~= '' then
+  local raw = redis.call('HGET', KEYS[3], 'data')
+  if not raw then return 'changed' end
+  local ok, server = pcall(cjson.decode, raw)
+  if not ok or type(server) ~= 'table' or server.serverId ~= ARGV[7] then return 'changed' end
+  local instance = type(server.configObservation) == 'table' and server.configObservation.instanceId or ''
+  if (instance or '') ~= ARGV[8] then return 'changed' end
+  if not admitFleetChange(ARGV[4], ARGV[5], ARGV[6]) then return 'changed' end
+end
+if ARGV[3] == '' then redis.call('DEL', KEYS[1])
+else redis.call('SET', KEYS[1], ARGV[3]) end
+redis.call('SET', KEYS[2], ARGV[4])
+return 'ok'
+LUA";
 
     /**
      * Get host connection summary — aggregates network counts per IRC host
@@ -1188,7 +1342,7 @@ LUA", [RedisKeys.server(server.serverId)],
         import std.algorithm : sort;
 
         HostConnectionSummary[string] hostMap;
-        auto netRepo = new NetworkRepository(redis);
+        auto netRepo = NetworkRepository.readOnly(redis);
 
         // Query all networks from MongoDB directly — the irc:assignments
         // Redis hash can be stale and contain UUIDs for deleted networks.
@@ -1253,8 +1407,7 @@ LUA", [RedisKeys.server(server.serverId)],
         return readCanonicalAssignments();
     }
 
-    private NetworkAssignment[] readCanonicalAssignments() {
-        NetworkAssignment[] result;
+    private void eachAssignment(scope void delegate(string networkId, string serverId) visit) {
         // Do not use RedisStorage.hgetAll: it swallows transport/protocol
         // failures and would turn an unavailable authority into an empty view.
         auto fields = db.hgetAll!string(RedisKeys.networkAssignments());
@@ -1264,14 +1417,19 @@ LUA", [RedisKeys.server(server.serverId)],
             if (fields.empty) throw new Exception("Malformed canonical assignment acknowledgement");
             const serverId = fields.front.idup;
             fields.popFront();
-            if (!networkId.length || !serverId.length) continue;
-            try { if (parseUUID(networkId[]) == UUID.init) continue; }
-            catch (Exception) { continue; }
-            NetworkAssignment assignment;
-            assignment.networkId = networkId;
-            assignment.serverId = serverId;
-            result ~= assignment;
+            visit(networkId, serverId);
         }
+    }
+
+    /// Status/preview readers must never acquire a writer or recover an owner.
+    NetworkAssignment[] readCanonicalAssignments() {
+        NetworkAssignment[] result;
+        eachAssignment((string networkId, string serverId) {
+            if (!networkId.length || !serverId.length) return;
+            try { if (parseUUID(networkId[]) == UUID.init) return; }
+            catch (Exception) { return; }
+            result ~= NetworkAssignment(networkId, serverId);
+        });
         return result;
     }
 

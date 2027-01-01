@@ -5,6 +5,7 @@ import std.conv : to;
 import std.datetime : Clock;
 import std.array : split, join;
 import vibe.data.json : Json, serializeToJson;
+import ircfiber.irc.config_observation : ConfigObservation, EngineSettings;
 /**
  * Decentralized Connection Server Model
  * 
@@ -98,6 +99,13 @@ struct ConnectionServer {
     string ipv6Prefix;
     /// Durable archival control capability; absent/old engines are unsupported.
     int archiveVersion;
+    /// Missing or unrecognized evidence does not change server capabilities.
+    ConfigObservation configObservation;
+
+    EngineSettings placement() const {
+        return EngineSettings(priority, maxConnections, fallbackOnly);
+    }
+
     /// Serializes to JSON.
     Json toJson() const {
         auto j = Json.emptyObject;
@@ -119,6 +127,7 @@ struct ConnectionServer {
         j["supportedRoutes"] = serializeToJson(supportedRoutes);
         j["ipv6Prefix"] = Json(ipv6Prefix);
         j["archiveVersion"] = Json(archiveVersion);
+        if (configObservation.schema == 1) j["configObservation"] = configObservation.toJson();
         j["registrationUnavailableFor"] = serializeToJson(registrationUnavailableFor);
         if (gitHash.length) j["gitHash"] = Json(gitHash);
         if (gitShort.length) j["gitShort"] = Json(gitShort);
@@ -152,6 +161,9 @@ struct ConnectionServer {
         if (j["priority"].type != Json.Type.undefined) s.priority = j["priority"].get!int;
         if (j["maxConnections"].type != Json.Type.undefined) s.maxConnections = j["maxConnections"].get!int;
         if (j["fallbackOnly"].type != Json.Type.undefined) s.fallbackOnly = j["fallbackOnly"].get!bool;
+        if (j["priority"].type == Json.Type.int_ && j["maxConnections"].type == Json.Type.int_
+                && j["fallbackOnly"].type == Json.Type.bool_)
+            s.configObservation = ConfigObservation.fromJson(j["configObservation"]);
         if (j["draining"].type != Json.Type.undefined) s.draining = j["draining"].get!bool;
         if (j["routingPolicyVersion"].type == Json.Type.int_)
             s.routingPolicyVersion = j["routingPolicyVersion"].get!int;

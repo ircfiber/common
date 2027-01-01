@@ -74,17 +74,36 @@ bool isFiberEnabled(RedisStorage redis) @trusted {
     }
 }
 
-/// Persists the Fiber enabled flag to Redis.
-void setFiberEnabled(RedisStorage redis, bool enabled) @trusted {
-    runNetworkWrite!void(redis, (ref NetworkWriter writer) {
-        setFiberEnabled(redis, enabled, writer);
-    });
-}
+enum FIBER_RECEIPT_KEY = "irc:config:receipt:fiber";
 
-void setFiberEnabled(RedisStorage redis, bool enabled, ref NetworkWriter writer) @trusted {
-    runNetworkRedisMutation!void(writer, (RedisDatabase db) {
-        db.set(FIBER_ENABLED_KEY, enabled ? "1" : "0");
+/// The toggle is committed before the fanout, within the same writer. A
+/// receipt proves only the flag write, not delivery of every lifecycle action.
+bool setFiberEnabled(ref NetworkWriter writer, bool enabled, bool clear,
+        string priorValue, string priorReceipt, string operationId) {
+    enum script = q"LUA
+if redis.call('EXISTS', 'irc:holder:maintenance:write-exclusion') ~= 0 then return 'maintenance' end
+for i, key in ipairs(KEYS) do
+  local old = redis.call('GET', key)
+  if (old ~= false) ~= (ARGV[2*i-1] == '1') or (old or '') ~= ARGV[2*i] then return 'conflict' end
+end
+redis.call('INCR', 'irc:config:epoch')
+redis.call('DEL', 'irc:config:watch', 'irc:config:fence')
+if ARGV[5] == '' then redis.call('DEL', KEYS[1]) else redis.call('SET', KEYS[1], ARGV[5]) end
+redis.call('SET', KEYS[2], ARGV[6])
+return 'ok'
+LUA";
+    if (!operationId.length) throw new Exception("Missing Fiber operation identity");
+    auto status = runNetworkRedisMutation!string(writer, (RedisDatabase db) {
+        auto result = db.eval!string(script, [FIBER_ENABLED_KEY, FIBER_RECEIPT_KEY], [
+            priorValue is null ? "0" : "1", priorValue, priorReceipt is null ? "0" : "1", priorReceipt,
+            clear ? "" : enabled ? "1" : "0", operationId]);
+        if (result.empty) throw new Exception("Missing Fiber acknowledgement");
+        return result.front.idup;
     });
+    if (status == "maintenance") throw new NetworkWriteUnavailableException();
+    if (status == "conflict") return false;
+    if (status != "ok") throw new NetworkWriteUnavailableException("network_write_incomplete");
+    return true;
 }
 
 /// TLS port for the platform-provided IRC server. Overridable via
@@ -339,7 +358,7 @@ void activateDefaultFiberNetwork(NetworkConfig cfg, UUID ownerId, RedisStorage r
     const selected = requireDefaultFiberPlacement(cfg, redis, serverRegistry, repo);
     if (!selected.length) return;
     auto serverId = serverRegistry.getServerForNetwork(cfg.id.toString());
-    if (!serverId.length) serverId = serverRegistry.claimNetwork(cfg.id.toString(), selected, writer);
+    if (!serverId.length) serverId = serverRegistry.claimNetwork(cfg.id.toString(), selected, writer, true);
     if (!serverId.length)
         throw new DefaultFiberPlacementException("No capable healthy connection server is available");
     if (serverId != selected || networkMoveFenced(redis.getDb(), cfg.id.toString())) {
@@ -512,7 +531,9 @@ LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], operation);
         refused({ registry.setMaxConnsPerHost(1); });
         refused({ registry.setEngineConfig(source, 1, 1, true); });
         refused({ registry.clearDraining(source); });
-        refused({ setFiberEnabled(redis, false); });
+        refused({ runNetworkWrite!void(redis, (ref NetworkWriter writer) {
+            setFiberEnabled(writer, false, false, "1", null, randomUUID().toString());
+        }); });
         refused({ setEgressDraining(db, label, "127.0.0.1", 1080, true, "proof", 1); });
         refused({ saveRoutingPolicy(db, policy.revision, policy); });
         refused({ registry.claimNetwork(id, target); });

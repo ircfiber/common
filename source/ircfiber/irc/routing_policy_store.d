@@ -4,6 +4,9 @@
 module ircfiber.irc.routing_policy_store;
 
 import std.conv : to;
+import std.uuid : randomUUID;
+import ircfiber.irc.config_observation : FleetMutation, FleetRecord, readFleetRecord,
+    fleetMarkerKey, FLEET_MUTATION_LUA;
 import vibe.data.json : Json, parseJsonString;
 import vibe.db.redis.redis : RedisDatabase;
 import ircfiber.irc.routing_policy;
@@ -119,16 +122,28 @@ bool certIdentityEnginesAware(RedisDatabase db) {
     } catch (Exception) { return false; }
 }
 
+/// Capture exact CAS bytes and activation alongside the receipt, never as
+/// separate reads straddling another writer.
+FleetRecord routingPolicyRecord(RedisDatabase db) {
+    try {
+        auto record = readFleetRecord(db, RedisKeys.egressRoutingPolicy(),
+            RedisKeys.routingHardBlocksActivated());
+        if (!record.raw.length) throw new RoutingPolicyUnavailableException();
+        return record;
+    } catch (Exception) { throw new RoutingPolicyUnavailableException(); }
+}
+
 /// The policy must already be explicitly seeded by the controlled migration.
 /// Revision and rollback activation are committed together, with no TTL.
 RoutingPolicyDocument saveRoutingPolicy(RedisDatabase db, long expectedRevision,
-                                        const RoutingPolicyDocument proposed) {
+                                        const RoutingPolicyDocument proposed,
+                                        FleetMutation mutation = FleetMutation.init) {
     auto validated = validatePolicySave(expectedRevision, proposed);
     Exception refusal;
     auto saved = runNetworkWrite!RoutingPolicyDocument(db, (ref NetworkWriter writer) {
         // Surface authoritative domain refusals after the owner returns.
         // An uncertain Redis callback still leaves its tracked step sticky.
-        try return saveValidatedRoutingPolicy(db, expectedRevision, validated, writer);
+        try return saveValidatedRoutingPolicy(db, expectedRevision, validated, writer, mutation);
         catch (RoutingPolicyConflictException e) { refusal = e; }
         catch (RoutingUpgradeException e) { refusal = e; }
         catch (RoutingPolicyUnavailableException e) { refusal = e; }
@@ -154,11 +169,17 @@ private RoutingPolicyDocument validatePolicySave(long expectedRevision,
 }
 
 private RoutingPolicyDocument saveValidatedRoutingPolicy(RedisDatabase db, long expectedRevision,
-        const RoutingPolicyDocument validated, ref NetworkWriter writer) {
+        const RoutingPolicyDocument validated, ref NetworkWriter writer,
+        FleetMutation mutation = FleetMutation.init) {
     requireRoutingUpgrade(db);
-    string raw;
-    auto current = readPolicy(db, raw);
-    if (current.revision != expectedRevision) throw new RoutingPolicyConflictException(current.revision);
+    const record = routingPolicyRecord(db);
+    RoutingPolicyDocument current;
+    try current = routingPolicyFromJson(parseJsonString(record.raw));
+    catch (Exception) { throw new RoutingPolicyUnavailableException(); }
+    if (current.revision != expectedRevision ||
+        (mutation.operationId.length && record != mutation.expected))
+        throw new RoutingPolicyConflictException(current.revision);
+    if (!mutation.operationId.length) mutation.operationId = randomUUID().toString();
     // A string placeholder avoids Redis cjson's limited numeric output precision.
     // Lua performs the increment and emits an exact integer, not a rounded JSON number.
     auto next = validated.toJson();
@@ -167,9 +188,11 @@ private RoutingPolicyDocument saveValidatedRoutingPolicy(RedisDatabase db, long 
         const replyRaw = runNetworkRedisMutation!string(writer, (RedisDatabase actualDb) {
             auto reply = actualDb.eval!string(SAVE_SCRIPT,
                 [RedisKeys.egressRoutingPolicy(), RedisKeys.routingHardBlocksActivated(),
-                 RedisKeys.routingSchemaVersion(), RedisKeys.serverList()],
-                [raw, expectedRevision.to!string, next.toString(), hasAdministrativeBlocks(validated) ? "1" : "0",
-                 RedisKeys.server("")]);
+                 RedisKeys.routingSchemaVersion(), RedisKeys.serverList(),
+                 fleetMarkerKey(RedisKeys.egressRoutingPolicy())],
+                [record.raw, expectedRevision.to!string, next.toString(), hasAdministrativeBlocks(validated) ? "1" : "0",
+                 RedisKeys.server(""), record.marker, record.activated ? "1" : "",
+                 mutation.operationId, mutation.fence, mutation.deadlineMs.to!string]);
             if (reply.empty) throw new RoutingPolicyUnavailableException();
             return reply.front.idup;
         });
@@ -232,12 +255,17 @@ private enum ENGINE_GATE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA
 if enginesAware(KEYS[1], ARGV[1]) then return '1' else return '0' end
 LUA";
 
-private enum SAVE_SCRIPT = ENGINE_GATE_FUNCTION ~ q"LUA
+private enum SAVE_SCRIPT = ENGINE_GATE_FUNCTION ~ FLEET_MUTATION_LUA ~ q"LUA
 if redis.call('EXISTS', 'irc:holder:maintenance:write-exclusion') ~= 0 then return cjson.encode({state='maintenance'}) end
 if redis.call('GET', KEYS[3]) ~= '1' then return cjson.encode({state='upgrade'}) end
 local current = redis.call('GET', KEYS[1])
 if not current then return cjson.encode({state='unavailable'}) end
-if current ~= ARGV[1] then return cjson.encode({state='changed', raw=current}) end
+local marker = redis.call('GET', KEYS[5])
+local activation = redis.call('GET', KEYS[2])
+if current ~= ARGV[1] or marker == '' or (marker or '') ~= ARGV[6]
+    or activation == '' or (activation or '') ~= ARGV[7] then
+  return cjson.encode({state='changed', raw=current})
+end
 if (ARGV[4] == '1' or redis.call('EXISTS', KEYS[2]) == 1) and not enginesAware(KEYS[4], ARGV[5]) then
   return cjson.encode({state='upgrade'})
 end
@@ -245,7 +273,10 @@ local revision = tonumber(ARGV[2]) + 1
 local encoded, count = string.gsub(ARGV[3], '"revision":"__ircfiber_revision__"',
   '"revision":' .. string.format('%.0f', revision), 1)
 if count ~= 1 then return cjson.encode({state='unavailable'}) end
-redis.call('SET', KEYS[1], encoded)
+if not admitFleetChange(ARGV[8], ARGV[9], ARGV[10]) then
+  return cjson.encode({state='changed', raw=current})
+end
+redis.call('MSET', KEYS[1], encoded, KEYS[5], ARGV[8])
 if ARGV[4] == '1' then redis.call('SET', KEYS[2], '1') end
 return cjson.encode({state='ok', raw=encoded})
 LUA";

@@ -139,6 +139,57 @@ EgressAdmission[] readEgressAdmissions(RedisDatabase db, const(EgressEndpointRef
     return result;
 }
 
+/// The exact circuit record and the last operator receipt travel only between
+/// the strict admin reader and the guarded writer, never on the status wire.
+struct EgressAdminRead {
+    EgressAdmission admission;
+    Json record;
+    string receipt;
+}
+
+string egressAdmissionReceiptKey(string label) {
+    return "irc:config:receipt:egress-admission:" ~ label;
+}
+
+EgressAdminRead[] readEgressAdmin(RedisDatabase db, const(EgressEndpointRef)[] exits, long nowMs) {
+    if (!exits.length) return null;
+    string[] keys, args = commonArgs(nowMs);
+    foreach (e; exits) {
+        keys ~= RedisKeys.egressAdmission(e.label);
+        keys ~= egressAdmissionReceiptKey(e.label);
+        args ~= egressAdmissionEndpoint(e.host, e.port);
+    }
+    auto reply = db.eval!string(ADMIN_READ_SCRIPT, keys, args);
+    if (reply.empty) throw new Exception("empty admission reply");
+    auto arr = parseJsonString(reply.front.idup);
+    if (arr.type != Json.Type.array || arr.length != exits.length)
+        throw new Exception("admission reply shape mismatch");
+    auto rows = new EgressAdminRead[exits.length];
+    foreach (i, ref row; rows) {
+        row.admission = viewFromJson(arr[i]["view"]);
+        row.record = arr[i]["record"];
+        row.receipt = arr[i]["receipt"].get!string;
+    }
+    return rows;
+}
+
+class EgressAdmissionConflict : Exception {
+    this() { super("Egress admission changed during review"); }
+}
+
+/// A concurrent quarantine, trial, endpoint change or another operator
+/// invalidates the review. Never overwrite the changed circuit.
+EgressAdmission setReviewedEgressDrain(RedisDatabase db, string label, string host, ushort port,
+        bool draining, string reason, long nowMs, Json record, string receipt, string operationId) {
+    if (!label.length || !operationId.length) throw new Exception("missing admission identity");
+    const exists = record.type != Json.Type.null_;
+    auto args = commonArgs(nowMs) ~ [egressAdmissionEndpoint(host, port), draining ? "1" : "0",
+        boundAdmissionReason(reason), exists ? "1" : "0", exists ? record.get!string : "", receipt, operationId];
+    return runNetworkWrite!EgressAdmission(db, (ref NetworkWriter writer) {
+        return setEgressDrainingAdmitted(label, args, writer);
+    });
+}
+
 /// Sets or clears the operator drain and returns the resulting admission.
 /// Resume never closes the circuit. On a malformed record or an endpoint
 /// mismatch this is the explicit acknowledgement of the current endpoint:
@@ -164,12 +215,15 @@ EgressAdmission setEgressDraining(RedisDatabase db, string label, string host, u
 }
 
 private EgressAdmission setEgressDrainingAdmitted(string label, string[] args, ref NetworkWriter writer) {
-    return runNetworkRedisMutation!EgressAdmission(writer, (RedisDatabase db) {
-        auto reply = db.eval!string(DRAIN_SCRIPT, [RedisKeys.egressAdmission(label)], args);
+    auto raw = runNetworkRedisMutation!string(writer, (RedisDatabase db) {
+        auto reply = db.eval!string(DRAIN_SCRIPT,
+            [RedisKeys.egressAdmission(label), egressAdmissionReceiptKey(label)], args);
         if (reply.empty) throw new Exception("empty admission reply");
-        if (reply.front == "maintenance") throw new NetworkWriteUnavailableException();
-        return viewFromJson(parseJsonString(reply.front.idup));
+        return reply.front.idup;
     });
+    if (raw == "maintenance") throw new NetworkWriteUnavailableException();
+    if (raw == "conflict") throw new EgressAdmissionConflict();
+    return viewFromJson(parseJsonString(raw));
 }
 
 /// Pre-dial admission decision.
@@ -455,11 +509,25 @@ end
 return cjson.encode(out)
 LUA";
 
+private enum ADMIN_READ_SCRIPT = PRELUDE ~ q"LUA
+local out = {}
+for i = 1, #KEYS, 2 do
+  local raw = redis.call('GET', KEYS[i])
+  local r, bad = decode(raw)
+  out[#out + 1] = {view = view(r, bad, ARGV[4 + #out]), record = raw or cjson.null,
+                   receipt = redis.call('GET', KEYS[i + 1]) or ''}
+end
+return cjson.encode(out)
+LUA";
+
 // ARGV[4] endpoint, [5] '1' drain / '0' resume, [6] reason.
 private enum DRAIN_SCRIPT = PRELUDE ~ q"LUA
 if redis.call('EXISTS', 'irc:holder:maintenance:write-exclusion') ~= 0 then return 'maintenance' end
 local endpoint, drain, reason = ARGV[4], ARGV[5] == '1', ARGV[6]
-local r, bad = decode(redis.call('GET', KEYS[1]))
+local raw = redis.call('GET', KEYS[1])
+if ARGV[7] and ((ARGV[7] == '1') ~= (raw ~= false) or (raw or '') ~= ARGV[8]
+    or (redis.call('GET', KEYS[2]) or '') ~= ARGV[9]) then return 'conflict' end
+local r, bad = decode(raw)
 if bad or (r and r.endpoint ~= endpoint) then
   local n = fresh(endpoint)
   n.open = true
@@ -473,7 +541,7 @@ if bad or (r and r.endpoint ~= endpoint) then
   end
   r = n
 elseif not r then
-  if not drain then return cjson.encode(view(nil, false, endpoint)) end
+  if not drain and not ARGV[10] then return cjson.encode(view(nil, false, endpoint)) end
   r = fresh(endpoint)
 else
   settleExpired(r)
@@ -482,7 +550,11 @@ r.draining = drain
 if drain then r.drainReason = reason else r.drainReason = '' end
 if drain then clearTrial(r) end
 r.gen = r.gen + 1
+-- Invalidate overlapping connectivity watches before publishing new admission.
+redis.call('INCR', 'irc:config:epoch')
+redis.call('DEL', 'irc:config:watch', 'irc:config:fence')
 save(KEYS[1], r)
+if ARGV[10] then redis.call('SET', KEYS[2], ARGV[10]) else redis.call('DEL', KEYS[2]) end
 return cjson.encode(view(r, false, endpoint))
 LUA";
 
