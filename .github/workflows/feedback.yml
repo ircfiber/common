@@ -15,4 +15,4 @@ permissions:
 jobs:
   feedback:
     if: github.event.action != 'closed' && github.event.action != 'converted_to_draft'
-    uses: ircfiber/.github/.github/workflows/pr-assistant.yml@cc472a7439161fa0586570282f3fde82b47ec725
+    uses: ircfiber/.github/.github/workflows/pr-assistant.yml@e21b4fab1dcc2ff491fcf2efa330c9dbe9050e88
