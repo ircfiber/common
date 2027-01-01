@@ -275,6 +275,16 @@ private SearchClassification classifyArchive(Bson doc, const Json payload, bool 
     return result;
 }
 
+/// Classifiers and alias collectors supply only nonempty strings, so $in
+/// implies the partial index's $exists predicate. Repeating $exists here can
+/// give MongoDB an unbounded multikey scan over the entire channel. Keep
+/// matching malformed scalar owners too: metadata validation must reject them.
+Bson searchAliasClause(string networkId, string channel, string[] names, bool mutations) {
+    auto clause = Bson(["networkId": Bson(networkId), "channel": Bson(channel)]);
+    clause[mutations ? "searchTarget" : "searchAliases"] = Bson(["$in": serializeToBson(names)]);
+    return clause;
+}
+
 /// Attach only projection metadata; the original payload and archive ID stay
 /// unchanged. Clearing stale fields also makes bootstrap reclassification safe.
 void searchMetadata(ref Bson doc, const Json payload) @trusted {

@@ -145,19 +145,10 @@ final class HistorySuppressionRepository {
                         && !row.classification.aliases.length)) continue;
             rows ~= row;
             if (row.classification.kind == SearchKind.message && row.classification.aliases.length) {
-                auto scope_ = Bson(["networkId": Bson(row.networkId), "channel": Bson(row.channel)]);
-                auto owner = scope_;
-                owner["searchAliases"] = Bson(["$in": serializeToBson(row.classification.aliases),
-                    "$exists": Bson(true)]);
-                owners ~= owner;
-                auto control = scope_;
-                control["searchTarget"] = Bson(["$in": serializeToBson(row.classification.aliases),
-                    "$exists": Bson(true)]);
-                controls ~= control;
+                owners ~= searchAliasClause(row.networkId, row.channel, row.classification.aliases, false);
+                controls ~= searchAliasClause(row.networkId, row.channel, row.classification.aliases, true);
             } else if (row.classification.kind == SearchKind.edit || row.classification.kind == SearchKind.redact) {
-                owners ~= Bson(["networkId": Bson(row.networkId), "channel": Bson(row.channel),
-                    "searchAliases": Bson(["$in": serializeToBson([row.classification.target]),
-                        "$exists": Bson(true)])]);
+                owners ~= searchAliasClause(row.networkId, row.channel, [row.classification.target], false);
             }
         }
         if (!rows.length) return;
