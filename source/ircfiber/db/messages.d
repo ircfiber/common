@@ -13,6 +13,7 @@ import vibe.data.json;
 import vibe.core.log;
 import ircfiber.db.mongo;
 import ircfiber.db.message_search : isSearchChannel, searchMetadata;
+import ircfiber.db.reply_history : addReplyMetadata;
 import ircfiber.db.history_page : HistoryBoundary, HistoryRow, HistoryTierPage, historyRowId, sameHistoryEvent;
 import ircfiber.db.history_retention : HistoryRetentionRepository, HistoryRetentionState,
     HistoryPolicy;
@@ -334,6 +335,20 @@ final class MessageRepository {
         AppMongoConnection.runCommand(ownership);
     }
 
+    /// Operator-only provisioning; archive writers never need DDL privileges.
+    static void ensureReplyIndexes() @trusted {
+        auto command = Bson.emptyObject;
+        command["createIndexes"] = Bson("messages");
+        command["indexes"] = Bson([
+            Bson(["name": Bson("reply_lookup_v1"),
+                "key": indexKeys(["networkId", "channel", "replyKeys", "_id"]),
+                "partialFilterExpression": Bson(["replyKeys": Bson(["$exists": Bson(true)])])]),
+            Bson(["name": Bson("reply_coverage_v1"),
+                "key": indexKeys(["networkId", "channel", "replyVersion", "_id"])])
+        ]);
+        checkArchiveReply(AppMongoConnection.runCommand(command));
+    }
+
     /// Add query indexes only. Retention DDL belongs to the operator migration.
     private void ensureIndexes() @trusted {
         if (indexesEnsured) return;
@@ -562,6 +577,7 @@ final class MessageRepository {
         // Preserve compatibility with the installed legacy TTL until cutover.
         if (!active && !isDirectBuffer(channel)) doc["tsAt"] = Bson(BsonDate(timestampMs));
         searchMetadata(doc, message);
+        addReplyMetadata(doc, message);
         return doc;
     }
 

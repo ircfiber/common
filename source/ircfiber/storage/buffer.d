@@ -833,6 +833,35 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         return hot;
     }
 
+    private static string exactHotKey(string serverId, string networkId, string channel) @safe {
+        auto norm = normalizeChannel(channel);
+        return serverId.length
+            ? KEY_PREFIX ~ serverId ~ ":" ~ networkId ~ ":" ~ norm
+            : KEY_PREFIX ~ networkId ~ ":" ~ norm;
+    }
+
+    /// Read one exact list, including controls. Unlike best-effort scrollback,
+    /// a failed read or decode must not look like a complete thread.
+    Json[] getReplyTail(string serverId, string networkId, string channel,
+                        ref HistoryReadScope view) @trusted {
+        auto historyView = hotHistoryScope(networkId, &view);
+        auto key = exactHotKey(serverId, networkId, channel);
+        auto source = Json(serverId.length ? serverId : "legacy");
+        auto db = redis.getDb();
+        Json[] rows;
+        foreach (raw; db.lrange!(ubyte[])(key, 0, MAX_SCROLLBACK - 1)) {
+            auto row = parseJsonString(sanitizeUtf8(cast(string) raw.idup));
+            if (row.type != Json.Type.object) throw new Exception("Invalid reply history row");
+            if (!historyHotRowVisible(row, historyView)) continue;
+            // Suppression uses the actual list's provenance, never the payload's.
+            row["_replyServer"] = source;
+            rows ~= row;
+        }
+        // Redis LPUSH puts the newest arrival first.
+        reverse(rows);
+        return rows;
+    }
+
     /// Chat entries (PRIVMSG / NOTICE / INVITE / WALLOPS) strictly newer than
     /// `afterTs` (ms), oldest-first, at most `limit` — the NEWEST `limit` when
     /// more exist. Feeds the connect-time sync's per-buffer unread tail
@@ -842,10 +871,7 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
     Json[] getUnreadTail(string serverId, string networkId, string channel, long afterTs, long limit,
                          HistoryReadScope* view = null) @trusted {
         auto historyView = hotHistoryScope(networkId, view);
-        auto norm = normalizeChannel(channel);
-        auto key = serverId.length
-            ? KEY_PREFIX ~ serverId ~ ":" ~ networkId ~ ":" ~ norm
-            : KEY_PREFIX ~ networkId ~ ":" ~ norm;
+        auto key = exactHotKey(serverId, networkId, channel);
         if (limit <= 0) return [];
         auto db = redis.getDb();
         const(ubyte[])[] rows;
