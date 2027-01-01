@@ -1,0 +1,27 @@
+name: Request PR review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: review-request-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  request:
+    if: '!github.event.pull_request.draft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Confirm the current head without checking out any code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
+            jq -e --arg head "$HEAD_SHA" '.state == "open" and (.draft | not) and .head.sha == $head'
