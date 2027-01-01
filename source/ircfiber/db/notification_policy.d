@@ -9,12 +9,13 @@ module ircfiber.db.notification_policy;
 /// format check here keeps tzdata out of the engine). Stored inside the
 /// preferences blob as `UserPreferences.notificationPolicy`.
 ///
-/// Maps (`networks`, `clients`, `ClientOverride.cells`) and arrays are replaced,
+/// Maps (`networks`, `senderMutes`, `clients`, `ClientOverride.cells`) and arrays are replaced,
 /// never mutated in place: struct copies (the prefs cache hands them out) share them.
 import std.algorithm.searching : canFind;
 import std.algorithm.sorting : sort;
-import std.string : strip;
-import std.uni : icmp;
+import std.string : indexOf, strip;
+import std.uni : icmp, isControl, isWhite, toLower;
+import std.utf : UTFException;
 import vibe.data.json;
 
 import ircfiber.db.preferences : MAX_HIGHLIGHT_WORDS, MAX_HIGHLIGHT_WORD_BYTES, MAX_DEVICE_PROFILES,
@@ -38,6 +39,9 @@ enum MAX_VIP_BYTES = 64;
 /// Most `highlight.exclude` entries, and the longest one in bytes.
 enum MAX_HIGHLIGHT_EXCLUDE = 100;
 enum MAX_HIGHLIGHT_EXCLUDE_BYTES = 256;
+/// Active sender rules per policy and bytes per identifier.
+enum MAX_SENDER_MUTES = 100;
+enum MAX_SENDER_MUTE_BYTES = 256;
 /// `clients` keys: `web` plus one per device profile.
 enum MAX_CLIENTS = 1 + MAX_DEVICE_PROFILES;
 /// The `clients` key of every browser.
@@ -119,6 +123,34 @@ struct HighlightSettings {
     bool ignoreServices = true;
 }
 
+/// A literal sender identity, scoped to one channel or the entire network.
+/// Only account rules can fall back to a complete ident@host.
+struct SenderMute {
+    string networkId;
+    string channel;
+    string kind;
+    string value;
+    long until;
+    string caseMapping;
+    string fallbackUserhost;
+
+    bool active(long nowMs) const @safe pure nothrow @nogc {
+        return until == -1 || nowMs < until;
+    }
+
+    Json toJson() const {
+        auto j = Json.emptyObject;
+        j["networkId"] = Json(networkId);
+        j["channel"] = Json(channel);
+        j["kind"] = Json(kind);
+        j["value"] = Json(value);
+        j["until"] = Json(until);
+        if (caseMapping.length) j["caseMapping"] = Json(caseMapping);
+        if (fallbackUserhost.length) j["fallbackUserhost"] = Json(fallbackUserhost);
+        return j;
+    }
+}
+
 /// How alerts look.
 struct Presentation {
     string preview = "full";
@@ -196,6 +228,8 @@ struct NotificationPolicy {
     EmailSettings email;
     /// networkId → `all` or `muted`.
     string[string] networks;
+    /// Lower-case rule UUID → immutable sender mute.
+    SenderMute[string] senderMutes;
     /// `web` or a lower-case install id → overrides.
     ClientOverride[string] clients;
     /// Unix ms of the v1 migration; 0 for accounts created on v2.
@@ -253,6 +287,9 @@ struct NotificationPolicy {
         auto nets = Json.emptyObject;
         foreach (k; sortedKeys(networks)) nets[k] = Json(networks[k]);
         j["networks"] = nets;
+        auto mutes = Json.emptyObject;
+        foreach (k; sortedKeys(senderMutes)) mutes[k] = senderMutes[k].toJson();
+        j["senderMutes"] = mutes;
         auto cl = Json.emptyObject;
         foreach (k; sortedKeys(clients)) cl[k] = clientJson(clients[k]);
         j["clients"] = cl;
@@ -422,6 +459,19 @@ struct NotificationPolicy {
                 foreach (string nid, lv; *n) {
                     if (nid.length && lv.type == Json.Type.string && NETWORK_LEVELS.canFind(lv.get!string))
                         p.networks[nid] = lv.get!string;
+                    else
+                        repair = true;
+                }
+            }
+        }
+        if (auto m = "senderMutes" in j) {
+            if (m.type != Json.Type.object) {
+                repair = true;
+            } else {
+                foreach (string id, entry; *m) {
+                    SenderMute rule;
+                    if (isLowerUuid(id) && parseSenderMute(entry, rule))
+                        p.senderMutes[id] = rule;
                     else
                         repair = true;
                 }
@@ -712,7 +762,7 @@ NotificationPolicy migrateFromV1(Json rawBlob, long nowMs, ref Json[string] buff
 /// `bad_request` (not a non-empty object), `field_not_patchable` (`clients`,
 /// `rev`, `v`, `migratedAt`), `unknown_field`, `invalid_value`,
 /// `email_not_offered`, `invalid_timezone`. JSON null is accepted only for
-/// `networks.<nid>` (it deletes that override). Cross-field rules
+/// `networks.<nid>` and `senderMutes.<id>` (deletion). Cross-field rules
 /// (`checkPolicy`) are checked on the result.
 string validatePatch(Json patch, out string field) {
     if (patch.type != Json.Type.object || patch.length == 0) return "bad_request";
@@ -786,6 +836,14 @@ string validatePatch(Json patch, out string field) {
                     if (x.type != Json.Type.string || !NETWORK_LEVELS.canFind(x.get!string)) return "invalid_value";
                 }
                 break;
+            case "senderMutes":
+                if (v.type != Json.Type.object) return "invalid_value";
+                foreach (string id, entry; v) {
+                    SenderMute rule;
+                    if (!isLowerUuid(id) || (entry.type != Json.Type.null_ && !parseSenderMute(entry, rule)))
+                        return "invalid_value";
+                }
+                break;
             case "bannerDismissed":
                 if (v.type != Json.Type.bool_) return "invalid_value";
                 break;
@@ -797,9 +855,12 @@ string validatePatch(Json patch, out string field) {
     return "";
 }
 
-/// Rules spanning fields, checked on a policy after `applyPatch`: quiet hours
-/// need a timezone (`invalid_timezone`, field `quiet.tz`). Returns "" when valid.
+/// Rules checked after merging and pruning expired sender mutes.
 string checkPolicy(const ref NotificationPolicy p, out string field) {
+    if (p.senderMutes.length > MAX_SENDER_MUTES) {
+        field = "senderMutes";
+        return "invalid_value";
+    }
     if (p.quiet.enabled && !p.quiet.tz.length) {
         field = "quiet.tz";
         return "invalid_timezone";
@@ -808,10 +869,30 @@ string checkPolicy(const ref NotificationPolicy p, out string field) {
 }
 
 /// Applies a merge-patch that passed `validatePatch`: objects merge, arrays
-/// replace (normalized), `networks.<nid>: null` deletes; `applyPreset` sets the
-/// desktop, sound and mobile cells of every class and leaves email alone.
+/// replace (normalized), null deletes a network override or sender mute.
+/// Returns false without changing the policy if a sender rule ID is reused
+/// for a different record. Supply `nowMs` to prune expirations on writes.
 /// Does not bump `rev` (`bumpPolicyRev` does, with the prefs).
-void applyPatch(ref NotificationPolicy p, Json patch) {
+bool applyPatch(ref NotificationPolicy p, Json patch, long nowMs = 0) {
+    auto changes = "senderMutes" in patch;
+    if ((changes !is null && changes.length) ||
+        (nowMs && p.senderMutes.byValue.canFind!(rule => !rule.active(nowMs)))) {
+        SenderMute[string] next;
+        foreach (id, ref rule; p.senderMutes)
+            if (rule.active(nowMs)) next[id] = rule;
+        if (changes !is null) foreach (string id, entry; *changes) {
+            if (entry.type == Json.Type.null_) {
+                next.remove(id);
+                continue;
+            }
+            SenderMute rule;
+            if (!parseSenderMute(entry, rule)) return false;
+            if (auto old = id in p.senderMutes)
+                if (*old != rule) return false;
+            if (rule.active(nowMs)) next[id] = rule;
+        }
+        p.senderMutes = next;
+    }
     if (auto v = "applyPreset" in patch) {
         const pr = PRESETS[presetIndex(v.get!string)];
         foreach (i; 0 .. 6) {
@@ -887,6 +968,7 @@ void applyPatch(ref NotificationPolicy p, Json patch) {
         p.networks = next;
     }
     if (auto v = "bannerDismissed" in patch) p.bannerDismissed = v.get!bool;
+    return true;
 }
 
 // ── PATCH /api/me/notification-policy/clients/:ref ────────────────────────
@@ -1064,11 +1146,75 @@ private string[] sortedKeys(V)(const V[string] aa) {
     return keys;
 }
 
+private bool isLowerUuid(string key) {
+    return isDeviceId(key) && key.toLower == key;
+}
+
 /// `web` or a lower-case install id.
 private bool isClientKey(string key) {
-    import std.uni : toLower;
+    return key == CLIENT_WEB || isLowerUuid(key);
+}
 
-    return key == CLIENT_WEB || (isDeviceId(key) && key.toLower == key);
+private bool senderIdentifier(string s) {
+    if (!s.length || s.length > MAX_SENDER_MUTE_BYTES) return false;
+    try {
+        foreach (dchar c; s)
+            if (isControl(c) || isWhite(c)) return false;
+    } catch (UTFException) {
+        return false;
+    }
+    return true;
+}
+
+private bool completeUserhost(string s) {
+    const at = s.indexOf('@');
+    return at > 0 && at + 1 < s.length && !s[at + 1 .. $].canFind('@') && !s.canFind('!');
+}
+
+/// Parse an entire record, never an RFC 7396 patch to individual fields.
+private bool parseSenderMute(Json j, out SenderMute rule) {
+    if (j.type != Json.Type.object || "channel" !in j) return false;
+    foreach (string key, v; j) {
+        if (key == "until") {
+            if (v.type != Json.Type.int_) return false;
+            rule.until = v.get!long;
+            continue;
+        }
+        if (v.type != Json.Type.string) return false;
+        const s = v.get!string;
+        if (key == "channel" && !s.length) continue;
+        if (!senderIdentifier(s)) return false;
+        switch (key) {
+            case "networkId": rule.networkId = s; break;
+            case "channel":
+                if (s.length < 2 || !"#&+!".canFind(s[0]) || s.canFind(',') || s.toLower != s)
+                    return false;
+                rule.channel = s;
+                break;
+            case "kind": rule.kind = s; break;
+            case "value": rule.value = s; break;
+            case "caseMapping":
+                if (s != "ascii" && s != "strict-rfc1459" && s != "rfc1459") return false;
+                rule.caseMapping = s;
+                break;
+            case "fallbackUserhost":
+                if (!completeUserhost(s)) return false;
+                rule.fallbackUserhost = s;
+                break;
+            default: return false;
+        }
+    }
+    // The cutoff must round-trip exactly through browser JSON numbers.
+    if (!rule.networkId.length || !rule.value.length ||
+        (rule.until != -1 && (rule.until <= 0 || rule.until > 9_007_199_254_740_991L))) return false;
+    if (rule.kind != "account" && rule.fallbackUserhost.length) return false;
+    if (rule.kind != "nick" && rule.caseMapping.length) return false;
+    switch (rule.kind) {
+        case "account": return rule.value != "*";
+        case "userhost": return completeUserhost(rule.value);
+        case "nick": return true;
+        default: return false;
+    }
 }
 
 private bool parseClient(string key, Json j, out ClientOverride o) {
