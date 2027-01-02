@@ -9,11 +9,31 @@ import vibe.data.bson : Bson;
 private immutable string[] textMimes = [
     "application/atom+xml", "application/ecmascript", "application/javascript",
     "application/json", "application/rdf+xml", "application/rss+xml",
-    "application/xhtml+xml", "application/xml",
+    "application/xhtml+xml", "application/xml", "application/csv", "application/x-python",
+    "application/x-sh", "application/x-yaml", "application/yaml",
 ];
-private immutable string[] genericMimes = ["", "application/octet-stream"];
+private immutable string[] genericMimes = ["", "application/octet-stream", "binary/octet-stream"];
+private immutable string[] documentMimes = [
+    "application/pdf", "application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+];
+private immutable string[] archiveMimes = [
+    "application/zip", "application/x-zip-compressed", "application/x-tar", "application/gzip",
+    "application/x-gzip", "application/x-bzip2", "application/x-xz", "application/x-7z-compressed",
+    "application/x-rar-compressed", "application/vnd.rar", "application/x-rar",
+];
+private immutable string[] audioExtensions = [
+    "mp3", "mp2", "m4a", "aac", "wav", "wave", "flac", "ogg", "oga", "opus", "weba",
+    "aiff", "aif", "wma", "mid", "midi", "amr",
+];
+private immutable string[] documentExtensions = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx"];
+private immutable string[] archiveExtensions = [
+    "zip", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "7z", "rar",
+];
 private immutable string[] videoExtensions = [
-    "mp4", "m4v", "webm", "mov", "avi", "mkv", "mpg", "mpeg", "flv", "wmv", "3gp",
+    "mp4", "m4v", "webm", "mov", "avi", "mkv", "mpg", "mpeg", "flv", "wmv", "3gp", "ogv",
 ];
 private immutable string[] imageExtensions = [
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg",
@@ -117,12 +137,18 @@ string uploadCategory(string mimeType, string originalFilename, string directUrl
     const mime = trimMime(mimeType);
     if (prefixAscii(mime, "image/")) return "image";
     if (prefixAscii(mime, "video/")) return "video";
+    if (prefixAscii(mime, "audio/")) return "audio";
+    if (inTable(mime, documentMimes)) return "document";
+    if (inTable(mime, archiveMimes)) return "archive";
     if (prefixAscii(mime, "text/") || inTable(mime, textMimes)) return "text";
     if (!inTable(mime, genericMimes)) return "other";
     const name = basename(uploadOriginalName(originalFilename, directUrl, filename));
     const ext = suffix(name);
     if (inTable(ext, videoExtensions)) return "video";
     if (inTable(ext, imageExtensions)) return "image";
+    if (inTable(ext, audioExtensions)) return "audio";
+    if (inTable(ext, documentExtensions)) return "document";
+    if (inTable(ext, archiveExtensions)) return "archive";
     if (inTable(ext, textExtensions) || inTable(name, textBasenames)) return "text";
     return "other";
 }
@@ -184,6 +210,9 @@ Bson uploadCategoryExpression() {
         "branches": Bson([
             Bson(["case": member(Bson("$$ext"), videoExtensions), "then": Bson("video")]),
             Bson(["case": member(Bson("$$ext"), imageExtensions), "then": Bson("image")]),
+            Bson(["case": member(Bson("$$ext"), audioExtensions), "then": Bson("audio")]),
+            Bson(["case": member(Bson("$$ext"), documentExtensions), "then": Bson("document")]),
+            Bson(["case": member(Bson("$$ext"), archiveExtensions), "then": Bson("archive")]),
             Bson(["case": Bson(["$or": Bson([member(Bson("$$ext"), textExtensions), member(Bson("$$name"), textBasenames)])]),
                 "then": Bson("text")]),
         ]), "default": Bson("other"),
@@ -198,6 +227,9 @@ Bson uploadCategoryExpression() {
             "branches": Bson([
                 Bson(["case": regexMatch("$$mime", "^image/"), "then": Bson("image")]),
                 Bson(["case": regexMatch("$$mime", "^video/"), "then": Bson("video")]),
+                Bson(["case": regexMatch("$$mime", "^audio/"), "then": Bson("audio")]),
+                Bson(["case": member(Bson("$$mime"), documentMimes), "then": Bson("document")]),
+                Bson(["case": member(Bson("$$mime"), archiveMimes), "then": Bson("archive")]),
                 Bson(["case": Bson(["$or": Bson([regexMatch("$$mime", "^text/"), member(Bson("$$mime"), textMimes)])]),
                     "then": Bson("text")]),
                 Bson(["case": member(Bson("$$mime"), genericMimes), "then": fallback]),
@@ -212,13 +244,18 @@ unittest {
     assert(uploadCategory("Video/MP4; codecs=avc1", "example.png") == "video");
     assert(uploadCategory("text/plain", "example.mp4") == "text");
     assert(uploadCategory(" APPLICATION/JSON \t; charset=utf-8", "example.png") == "text");
-    assert(uploadCategory("application/pdf", "example.py") == "other");
-    assert(uploadCategory("application/zip", "example.txt") == "other");
+    assert(uploadCategory("application/pdf", "example.py") == "document");
+    assert(uploadCategory("application/zip", "example.txt") == "archive");
+    assert(uploadCategory("audio/mpeg", "example.txt") == "audio");
+    assert(uploadCategory("application/octet-stream", "example.CSV") == "text");
+    assert(uploadCategory("", "report.XLSX") == "document");
+    assert(uploadCategory("", "music.opus") == "audio");
+    assert(uploadCategory("", "source.tar.gz") == "archive");
     assert(uploadCategory("application/octet-stream", "example.PY") == "text");
     assert(uploadCategory("", "example.SVG") == "image");
     assert(uploadCategory("", "example.M4V") == "video");
     assert(uploadCategory("", "example.unknown") == "other");
-    assert(uploadCategory("", "example.pdf") == "other");
+    assert(uploadCategory("", "example.pdf") == "document");
     assert(uploadCategory("", "") == "other");
     assert(uploadCategory("", "py") == "other");
     assert(uploadCategory("", "directory\\DOCKERFILE") == "text");
@@ -253,10 +290,11 @@ unittest {
     import std.uuid : randomUUID;
     import vibe.db.mongo.cursor;
     import vibe.db.mongo.collection : AggregateOptions;
-    if (!connectIsolatedTestMongo("upload_category parity")) return;
-    auto collection = AppMongoConnection.getDb()["upload_category_test"];
     const id = randomUUID().toString();
-    scope (exit) collection.deleteMany(Bson(["testId": Bson(id)]));
+    if (!connectIsolatedTestMongo("upload_category parity", "files_category_" ~ id ~ "_test")) return;
+    auto db = AppMongoConnection.getDb();
+    scope(exit) db.runCommandChecked(Bson(["dropDatabase": Bson(1)]));
+    auto collection = db["upload_category_test"];
     struct Example { string mime; string original; string url; string display; }
     Example[] examples = [
         Example(" IMAGE/PNG ; charset=binary", "movie.mp4"),
@@ -269,6 +307,12 @@ unittest {
     foreach (ext; textExtensions) examples ~= Example("application/octet-stream", "source." ~ ext);
     foreach (ext; imageExtensions) examples ~= Example("", "source." ~ ext);
     foreach (ext; videoExtensions) examples ~= Example("", "source." ~ ext);
+    foreach (ext; audioExtensions) examples ~= Example("", "source." ~ ext);
+    foreach (ext; documentExtensions) examples ~= Example("", "source." ~ ext);
+    foreach (ext; archiveExtensions) examples ~= Example("", "source." ~ ext);
+    foreach (mime; documentMimes) examples ~= Example(mime, "source.mp4");
+    foreach (mime; archiveMimes) examples ~= Example(mime, "source.mp4");
+    examples ~= Example("AUDIO/mpeg; codecs=mp3", "source.doc");
     foreach (name; textBasenames) examples ~= Example("", name);
     foreach (mime; textMimes) examples ~= Example(mime, "source.mp4");
     foreach (i, example; examples) {

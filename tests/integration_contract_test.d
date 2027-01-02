@@ -76,7 +76,7 @@ private UnitTestResult runContracts() {
 void main() {
     enum stored = "0123456789abcdef0123456789abcdef.PY";
     assert(uploadCategory("", "image.SVG") == "image");
-    assert(uploadCategory("application/pdf", "source.py") == "other");
+    assert(uploadCategory("application/pdf", "source.py") == "document");
     assert(uploadOriginalName("", "/uploads/" ~ stored, "renamed.pdf") == stored);
     bool ownerRejected;
     try uploadLibraryPage("");

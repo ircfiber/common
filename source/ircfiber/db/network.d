@@ -239,10 +239,19 @@ final class NetworkRepository {
         defaultRedis = redis;
     }
 
+    /// Configuration previews must not acquire a writer or run token migration.
+    static NetworkRepository readOnly(RedisStorage redis) {
+        return new NetworkRepository(redis, AppMongoConnection.getDb()["networks"]);
+    }
+
+    private this(RedisStorage redis, typeof(collection) networks) {
+        cache = redis is null ? defaultRedis : redis;
+        collection = networks;
+    }
+
     /// Creates a repository with the caller's connection, or this thread's default.
     this(RedisStorage cacheRedis = null) {
-        cache = cacheRedis is null ? defaultRedis : cacheRedis;
-        collection = AppMongoConnection.getDb()["networks"];
+        this(cacheRedis, AppMongoConnection.getDb()["networks"]);
         // Boot migration stays best-effort, but refusal never dispatches DDL
         // or a document mutation.
         try runNetworkWrite!void(cache, (ref NetworkWriter writer) {
@@ -253,8 +262,7 @@ final class NetworkRepository {
 
     /// Reuse a logical operation's already admitted owner.
     this(RedisStorage cacheRedis, ref NetworkWriter writer) {
-        cache = cacheRedis;
-        collection = AppMongoConnection.getDb()["networks"];
+        this(cacheRedis, AppMongoConnection.getDb()["networks"]);
         purgeLegacyBncTokens(writer);
     }
 
